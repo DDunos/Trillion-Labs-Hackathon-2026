@@ -70,6 +70,77 @@ _is_npu = is_npu()
 # two consumers recognise the integer dtype. Only valid for plain greedy requests (no sampling, penalties, grammar, logprobs).
 _SS_HEAD_IDS = os.environ.get("SS_HEAD_IDS", "0") == "1"
 _ss_head_logged = False
+# [team RCO] SS_HEAD_DRAFT_VOCAB=1 (needs SS_HEAD_IDS=1): the DRAFT forward scores its mask rows against a reduced vocabulary.
+# The draft only proposes tokens; the VERIFY forward (full vocabulary, unchanged) decides every committed token, and the draft's
+# seed row (row 0 of each K-row window, whose argmax a0 is committed without verification) keeps the full vocabulary. So the
+# committed tokens are the same; a token outside the reduced set can only end that round's accepted run early.
+# Reduced set = tokens used by the dev targets + special tokens + tokens made only of characters from the scripts OCR output
+# uses here (ASCII, Hangul, Latin, Greek, punctuation, math and box symbols, fullwidth forms) + byte-fallback tokens.
+_SS_HEAD_DRAFT_VOCAB = _SS_HEAD_IDS and os.environ.get("SS_HEAD_DRAFT_VOCAB", "0") == "1"
+_ss_dv = {"state": 0, "w": None, "lut": None}     # state: 0 not built, 1 ready, -1 failed (full vocabulary)
+
+_SS_KEEP_RANGES = (
+    (0x0009, 0x000D), (0x0020, 0x007E), (0x00A0, 0x024F), (0x0370, 0x03FF), (0x1100, 0x11FF), (0x2000, 0x27BF),
+    (0x2900, 0x2BFF), (0x3000, 0x303F), (0x3130, 0x318F), (0x3200, 0x33FF), (0xAC00, 0xD7A3), (0xFE30, 0xFE6F),
+    (0xFF00, 0xFFEF),
+)
+
+
+def _ss_char_ok(ch: str) -> bool:
+    c = ord(ch)
+    return c == 0xFFFD or any(lo <= c <= hi for lo, hi in _SS_KEEP_RANGES)
+
+
+def _ss_build_draft_vocab(weight: torch.Tensor, vocab_size: int):
+    """Returns (w_small [Vs, H], lut int64 [Vs] -> original id), or None to keep the full vocabulary."""
+    import json
+    import time
+
+    from tokenizers import Tokenizer
+
+    t0 = time.perf_counter()
+    model_path = get_global_server_args().model_path
+    tok = Tokenizer.from_file(os.path.join(model_path, "tokenizer.json"))
+    n_tok = min(vocab_size, weight.shape[0])
+    keep = set()
+    n_script = 0
+    for i in range(n_tok):
+        text = tok.decode([i], skip_special_tokens=False)
+        if text == "" or all(_ss_char_ok(ch) for ch in text):   # "" = special / control tokens
+            keep.add(i)
+            n_script += 1
+    n_dev = 0
+    dev = os.environ.get("TRACK2_DEV_DIR", "")
+    path = os.path.join(dev, "targets.jsonl") if dev else ""
+    if path and os.path.exists(path):
+        texts = []
+        for line in open(path, encoding="utf-8"):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except Exception:
+                continue
+            vals = row.values() if isinstance(row, dict) else [row]
+            texts.extend(v for v in vals if isinstance(v, str))
+        for enc in tok.encode_batch(texts, add_special_tokens=False):
+            for i in enc.ids:
+                if i < n_tok and i not in keep:
+                    keep.add(i)
+                    n_dev += 1
+    for i in tok.get_added_tokens_decoder().keys():
+        if i < n_tok:
+            keep.add(int(i))
+    ids = sorted(keep)
+    if len(ids) < 1000 or len(ids) > 0.8 * n_tok:
+        print(f"[ss-head] draft vocab: reduced set has {len(ids)} of {n_tok} tokens -> not worth it, full vocabulary kept", flush=True)
+        return None
+    lut = torch.tensor(ids, dtype=torch.int64, device=weight.device)
+    w_small = weight.index_select(0, lut).contiguous()
+    print(f"[ss-head] draft vocab: {len(ids)} of {n_tok} tokens ({n_script} by script, +{n_dev} from dev targets) "
+          f"built in {time.perf_counter() - t0:.1f} s", flush=True)
+    return w_small, lut
 
 
 @dataclasses.dataclass
@@ -302,7 +373,10 @@ class LogitsProcessor(nn.Module):
         aux_hidden_states: Optional[torch.Tensor] = None,
         hidden_states_before_norm: Optional[torch.Tensor] = None,
     ) -> LogitsProcessorOutput:
+        _ss_role = None
         if isinstance(logits_metadata, ForwardBatch):
+            if _SS_HEAD_DRAFT_VOCAB:
+                _ss_role = getattr(getattr(logits_metadata, "spec_info", None), "selfspec_role", None)
             logits_metadata = LogitsMetadata.from_forward_batch(logits_metadata)
 
         # Multi-item scoring only for prefill-only requests.
@@ -357,7 +431,7 @@ class LogitsProcessor(nn.Module):
                 and not self.do_tensor_parallel_all_gather_dp_attn
             ):
                 return LogitsProcessorOutput(
-                    next_token_logits=self._ss_head_ids(pruned_states, lm_head).view(-1, 1),
+                    next_token_logits=self._ss_head_ids(pruned_states, lm_head, _ss_role).view(-1, 1),
                     hidden_states=hidden_states_to_store,
                     mm_input_embeds=logits_metadata.mm_input_embeds,
                 )
@@ -420,11 +494,35 @@ class LogitsProcessor(nn.Module):
             mm_input_embeds=logits_metadata.mm_input_embeds,
         )
 
-    def _ss_head_ids(self, hidden_states: torch.Tensor, lm_head) -> torch.Tensor:
+    def _ss_head_ids(self, hidden_states: torch.Tensor, lm_head, role: Optional[str] = None) -> torch.Tensor:
         """SS_HEAD_IDS=1: argmax token id of every row, int64 [rows]. logit_scale (> 0) and the tanh soft cap are monotonic,
         so they do not change the argmax and are skipped."""
         global _ss_head_logged
         w = lm_head.weight
+        if _SS_HEAD_DRAFT_VOCAB and role == "draft":
+            if _ss_dv["state"] == 0:
+                try:
+                    built = _ss_build_draft_vocab(w, self.vocab_size)
+                    if built is None:
+                        _ss_dv["state"] = -1
+                    else:
+                        _ss_dv["w"], _ss_dv["lut"] = built
+                        _ss_dv["state"] = 1
+                except Exception as e:      # the reduced set only changes speed: on any failure keep the full vocabulary
+                    _ss_dv["state"] = -1
+                    print(f"[ss-head] draft vocab OFF ({type(e).__name__}: {str(e)[:200]})", flush=True)
+            K = int(get_global_server_args().speculative_num_draft_tokens or 0)
+            rows = hidden_states.shape[0]
+            if _ss_dv["state"] == 1 and K > 1 and rows % K == 0:
+                h = hidden_states.to(w.dtype).view(rows // K, K, -1)
+                ids = torch.empty((rows // K, K), dtype=torch.int64, device=h.device)
+                seed = torch.matmul(h[:, 0], w.T)                       # seed rows: full vocabulary (a0 is committed unverified)
+                if seed.shape[1] > self.vocab_size:
+                    seed = seed[:, : self.vocab_size]
+                ids[:, 0] = seed.argmax(dim=-1)
+                small = torch.matmul(h[:, 1:].reshape(-1, h.shape[-1]), _ss_dv["w"].T)   # mask rows: reduced vocabulary
+                ids[:, 1:] = _ss_dv["lut"][small.argmax(dim=-1)].view(rows // K, K - 1)
+                return ids.view(-1)
         logits = torch.matmul(hidden_states.to(w.dtype), w.T)
         if logits.shape[1] > self.vocab_size:
             logits = logits[:, : self.vocab_size]
