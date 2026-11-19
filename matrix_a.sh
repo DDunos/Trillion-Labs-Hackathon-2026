@@ -1,0 +1,12 @@
+#!/bin/bash
+# 입장 제한 실험: 서버 제출 설정 기준, MAXREQ 64/128/201 x CLIP 기본/256
+cd ~/eng
+S='WARMUP=all WARMUP_FLIP=1 SS_GLM_VIT_SDPA=1 TOKENIZER_WORKERS=1 SS_MM_DEVICE=cpu MAXREQ=96 CONCURRENCY=402 SGLANG_MM_SKIP_COMPUTE_HASH=1 SS_MM_MAXPIX_TEXT=80000 SS_MM_MAXPIX_FORMULA=80000 SS_MM_MAXPIX_TABLE=401408 DRAFT=25 SS_HEAD_IDS=1 ORDER=long MAXTOK_TEXT=1024 MAXTOK_FORMULA=768 MAXTOK_TABLE=1536 SS_ROUNDLOG=1 MPS=1 N_SERVERS=2'
+while pgrep -f "^python3 quick_eng.py" >/dev/null; do sleep 3; done
+i=10
+for clip in "" "SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION=256 "; do
+  for mr in 64 128 201; do
+    ./qc.sh a$i "${clip}$S MAXREQ=$mr python3 serve.py" 2
+    i=$((i+1))
+  done
+done
