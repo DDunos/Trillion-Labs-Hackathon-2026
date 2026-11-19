@@ -37,6 +37,7 @@ TASK_MAXTOK = {t: int(os.environ[k]) for t, k in (("text", "MAXTOK_TEXT"), ("for
 ORDER = os.environ.get("ORDER", "manifest")     # manifest | task (table, formula, text 순) | size (파일 큰 순)
 RETRIES = int(os.environ.get("RETRIES", "2"))   # 실패한 크롭 재시도 횟수 (빈 답은 0점이라 표 1개 실패 = -1.6점)
 TASK_RANK = {"table": 0, "formula": 1, "text": 2}
+ORDER2 = os.environ.get("ORDER2", "")           # "" | px | bytes : 같은 과제 안에서 큰 크롭부터 (run_manifest 참고)
 WARMUP = os.environ.get("WARMUP", str(2 * CONCURRENCY))   # 워밍업 크롭 수, 또는 "all" (dev 전체)
 WARMUP_PASSES = int(os.environ.get("WARMUP_PASSES", "1"))
 WARMUP_FLIP = os.environ.get("WARMUP_FLIP", "0") == "1"   # 워밍업 이미지를 180도 돌려 보낸다 (캐시 편향 제거)
@@ -280,6 +281,35 @@ def run_manifest(folder, limit=None, stats=None, flip=False):
         items.sort(key=lambda m: {"table": 0, "text": 1, "formula": 2}.get(m.get("task"), 3))
     elif ORDER == "size":
         items.sort(key=lambda m: -os.path.getsize(os.path.join(folder, m["image"])))
+    if ORDER2 in ("px", "bytes"):
+        # ORDER2 (기본 꺼짐): ORDER 가 정한 과제 순서는 그대로 두고, 같은 과제 안에서는 큰 크롭부터 보낸다 (px = 가로x세로,
+        # bytes = 파일 크기). 전체 시간은 라운드를 가장 많이 도는 요청(가장 긴 표, 긴 본문)이 끝나는 시각으로 정해지는데,
+        # manifest 순서로는 그런 요청이 과제의 맨 뒤에 올 수 있다(가장 큰 표가 표 63개 중 63번째). 늦게 들어간 긴 요청은
+        # 다른 요청이 다 끝난 뒤 혼자 남아 꼬리를 만든다. 모든 크롭에 같은 규칙(크기순)을 적용하며 내용은 보지 않는다.
+        def _sz(m):
+            path = os.path.join(folder, m["image"])
+            if ORDER2 == "bytes":
+                return os.path.getsize(path)
+            try:
+                with open(path, "rb") as f:
+                    head = f.read(24)
+                if head[:8] == b"\x89PNG\r\n\x1a\n":
+                    return int.from_bytes(head[16:20], "big") * int.from_bytes(head[20:24], "big")
+                from PIL import Image
+                with Image.open(path) as im:
+                    return im.size[0] * im.size[1]
+            except Exception:
+                return os.path.getsize(path)
+        rank, groups = {}, []
+        for m in items:                       # 과제 묶음이 처음 나온 순서를 유지한다
+            t = m.get("task")
+            if t not in rank:
+                rank[t] = len(groups)
+                groups.append([])
+            groups[rank[t]].append(m)
+        if ORDER == "manifest":               # 과제 순서가 없으면 전체를 크기순으로
+            groups = [items]
+        items = [m for g in groups for m in sorted(g, key=lambda m: -_sz(m))]
     rows = []
     lane_n = {}
     for k, m in enumerate(items):          # 서버 배정: 보내는 순서대로 번갈아 (과제가 서버마다 고르게 섞인다)
@@ -441,6 +471,21 @@ def _main():
         keep = sorted(os.sched_getaffinity(0))[:cpus]
         os.sched_setaffinity(0, keep)            # 이 뒤에 뜨는 서버 프로세스 전부가 물려받는다
         log(f"CPUS={cpus}: affinity {keep}")
+        slow = float(os.environ.get("CPUSLOW", "0") or 0)   # 로컬 측정 전용: 코어마다 방해 프로세스를 하나씩 붙여 느린 CPU 를 흉내 낸다
+        if slow > 0:                                         # (각 코어 시간의 slow 비율을 가져간다. 제출에는 넣지 않는다)
+            for c in keep:
+                if os.fork() == 0:
+                    try:
+                        os.sched_setaffinity(0, [c])
+                        on, off = 0.0005 * slow / max(1e-6, 1 - slow), 0.0005
+                        while os.getppid() != 1:
+                            t = time.perf_counter() + on
+                            while time.perf_counter() < t:
+                                pass
+                            time.sleep(off)
+                    finally:
+                        os._exit(0)
+            log(f"CPUSLOW={slow}: one duty-cycle spinner per core")
     if PRESCALE > 0:
         global _PS_POOL
         import multiprocessing
