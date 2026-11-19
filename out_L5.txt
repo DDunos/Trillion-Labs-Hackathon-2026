@@ -22,3 +22,54 @@ A copy of this license is made available in this container at /NGC-DL-CONTAINER-
 [harness] run 1: starting team process (untimed load)
 [harness] run 1: test wall time 3.989 s
 [harness] run 2: starting team process (untimed load)
+[harness] run 2: test wall time 3.695 s
+[harness] QUICK wall time (median of 2): 3.842 s  runs=['3.989', '3.695']
+--- team log ---
+[ss-vit-graph] usage: calls=1 replay=1 eager_list=0 eager_orig=0
+[ss-vit-graph] usage: calls=10 replay=10 eager_list=0 eager_orig=0
+[ss-vit-graph] usage: calls=1 replay=1 eager_list=0 eager_orig=0
+[ss-mm] n=100 최근 100건 평균: load=5.3ms lock대기=0.0ms proc=13.3ms rope+pack=0.7ms | 구간 2.40s = 42 req/s, 동시 최대 1
+[ss-vit-graph] usage: calls=10 replay=10 eager_list=0 eager_orig=0
+[ss-mm] n=200 최근 100건 평균: load=2.7ms lock대기=0.0ms proc=2.7ms rope+pack=0.3ms | 구간 0.81s = 123 req/s, 동시 최대 1
+[ss-vit-graph] usage: calls=100 replay=100 eager_list=0 eager_orig=0
+[ss-vit-graph] usage: calls=100 replay=93 eager_list=7 eager_orig=0
+[reference] warm-up(flip=1) pass 1/1 on 402 dev crops: 9.0 s
+[reference] [stats] warmup-1: n=402 total=9.00s order=long conc=402 servers=2 tokens=73573 tok/s=8178 retried=0 empty=0 maxtok=4096/{'text': 1024, 'formula': 768, 'table': 1536}
+[reference] [stats] 완료 시점: 50%=6.01s 90%=7.26s 95%=7.92s 99%=8.67s 100%=8.98s  (90%~100% 구간이 길면 꼬리가 병목)
+[reference] [stats] text     n=210 지연 평균=5.05s 중앙=5.41s 최대=8.29s | 토큰 합=38186 평균=182 최대=1024 | 마지막 완료=8.98s
+[reference] [stats] formula  n=129 지연 평균=4.24s 중앙=4.37s 최대=6.17s | 토큰 합=6771 평균=52 최대=768 | 마지막 완료=7.92s
+[reference] [stats] table    n= 63 지연 평균=5.22s 중앙=5.02s 최대=8.36s | 토큰 합=28616 평균=454 최대=1536 | 마지막 완료=8.74s
+[reference] [stats] server 0: n=168 토큰 합=45289 마지막 완료=8.98s (window=0)
+[reference] [stats] server 1: n=234 토큰 합=28284 마지막 완료=8.67s (window=0)
+[reference] [stats] 늦게 끝난 크롭: ko-text-0109 task=text 시작=0.69s 끝=8.98s 토큰=1024
+[reference] [stats] 늦게 끝난 크롭: ko-text-0146 task=text 시작=0.79s 끝=8.82s 토큰=1024
+[reference] [stats] 늦게 끝난 크롭: ko-text-0090 task=text 시작=0.65s 끝=8.74s 토큰=1024
+[reference] [stats] 늦게 끝난 크롭: ko-table-0459 task=table 시작=0.37s 끝=8.74s 토큰=1536
+[reference] [stats] 늦게 끝난 크롭: ko-text-0044 task=text 시작=0.59s 끝=8.67s 토큰=1024
+[reference] [stats] 늦게 끝난 크롭: ko-text-0120 task=text 시작=0.72s 끝=8.65s 토큰=1024
+[reference] [stats] 늦게 끝난 크롭: ko-text-0106 task=text 시작=0.69s 끝=8.63s 토큰=1024
+[reference] [stats] 늦게 끝난 크롭: ko-text-0063 task=text 시작=0.62s 끝=8.54s 토큰=1024
+[ss-mm] n=300 최근 100건 평균: load=2.2ms lock대기=0.0ms proc=3.1ms rope+pack=0.3ms | 구간 6.57s = 15 req/s, 동시 최대 1
+[ss-mm] n=200 최근 100건 평균: load=4.1ms lock대기=0.0ms proc=6.7ms rope+pack=0.3ms | 구간 7.32s = 14 req/s, 동시 최대 1
+[ss-mm] n=400 최근 100건 평균: load=3.3ms lock대기=0.0ms proc=2.5ms rope+pack=0.3ms | 구간 0.85s = 118 req/s, 동시 최대 1
+[ss-mm] n=300 최근 100건 평균: load=3.7ms lock대기=0.0ms proc=5.9ms rope+pack=0.4ms | 구간 1.39s = 72 req/s, 동시 최대 1
+[reference] [stats] 1-test: n=402 total=3.99s order=long conc=402 servers=2 tokens=50914 tok/s=12773 retried=0 empty=0 maxtok=4096/{'text': 1024, 'formula': 768, 'table': 1536}
+[reference] [stats] 완료 시점: 50%=2.81s 90%=3.54s 95%=3.59s 99%=3.75s 100%=3.97s  (90%~100% 구간이 길면 꼬리가 병목)
+[reference] [stats] text     n=210 지연 평균=2.22s 중앙=2.50s 최대=3.82s | 토큰 합=15445 평균=74 최대=335 | 마지막 완료=3.97s
+[reference] [stats] formula  n=129 지연 평균=2.23s 중앙=2.40s 최대=2.74s | 토큰 합=6032 평균=47 최대=221 | 마지막 완료=3.11s
+[reference] [stats] table    n= 63 지연 평균=2.78s 중앙=2.80s 최대=3.74s | 토큰 합=29437 평균=467 최대=1429 | 마지막 완료=3.80s
+[reference] [stats] server 0: n=168 토큰 합=37255 마지막 완료=3.97s (window=0)
+[reference] [stats] server 1: n=234 토큰 합=13659 마지막 완료=3.57s (window=0)
+[reference] [stats] 늦게 끝난 크롭: ko-text-0146 task=text 시작=0.14s 끝=3.97s 토큰=266
+[reference] [stats] 늦게 끝난 크롭: ko-text-0100 task=text 시작=0.11s 끝=3.85s 토큰=289
+[reference] [stats] 늦게 끝난 크롭: shot-table-012 task=table 시작=0.06s 끝=3.80s 토큰=1429
+[reference] [stats] 늦게 끝난 크롭: ko-text-0153 task=text 시작=0.15s 끝=3.79s 토큰=160
+[reference] [stats] 늦게 끝난 크롭: ko-text-0109 task=text 시작=0.13s 끝=3.75s 토큰=229
+[reference] [stats] 늦게 끝난 크롭: ko-text-0215 task=text 시작=0.17s 끝=3.74s 토큰=129
+[reference] [stats] 늦게 끝난 크롭: odb-exam_paper_en-file-putnam-archive_2002_Solutions_2002s_page_004-15 task=text 시작=0.24s 끝=3.72s 토큰=195
+[reference] [stats] 늦게 끝난 크롭: odb-docstructbench_llm-raw-scihub-o.O-j.1365-2117.2002.00179.x.pdf_10-3 task=text 시작=0.29s 끝=3.70s 토큰=204
+[2026-11-19 20:20:23] SIGQUIT received. signum=None, frame=None. It usually means one child failed.
+[2026-11-19 20:20:24] SIGQUIT received. signum=None, frame=None. It usually means one child failed.
+--- 기록 (222초 소요) ---
+| L5 (quick) | `CPUS=8 SS_ROUNDLOG=1 SS_MM_VALCACHE=1 LANES=table,text/text,formula DRAFT_LIST=25,13 WARMUP=all WARMUP_FLIP=1 SS_GLM_VIT_SDPA=1 TOKENIZER_WORKERS=1 SS_MM_DEVICE=cpu MAXREQ=96 CONCURRENCY=402 SGLANG_MM_SKIP_COMPUTE_HASH=1 SS_MM_MAXPIX_TEXT=80000 SS_MM_MAXPIX_FORMULA=80000 SS_MM_MAXPIX_TABLE=401408 DRAFT=25 SS_HEAD_IDS=1 ORDER=long MAXTOK_TEXT=1024 MAXTOK_FORMULA=768 MAXTOK_TABLE=1536 MPS=1 N_SERVERS=2 MAXREQ=64 python3 serve.py` | 3.842 | 3.99 / 3.69 | - | - | - | - | 20:22 |
+로그: /home/shadeform/runs/q_L5/output/

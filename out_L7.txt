@@ -1,0 +1,22 @@
+=== L7 : CPUS=8 SS_ROUNDLOG=1 SS_MM_VALCACHE=1 LANES=table,formula/text DRAFT_LIST=33,13 WARMUP=all WARMUP_FLIP=1 SS_GLM_VIT_SDPA=1 TOKENIZER_WORKERS=1 SS_MM_DEVICE=cpu MAXREQ=96 CONCURRENCY=402 SGLANG_MM_SKIP_COMPUTE_HASH=1 SS_MM_MAXPIX_TEXT=80000 SS_MM_MAXPIX_FORMULA=80000 SS_MM_MAXPIX_TABLE=401408 DRAFT=25 SS_HEAD_IDS=1 ORDER=long MAXTOK_TEXT=1024 MAXTOK_FORMULA=768 MAXTOK_TABLE=1536 MPS=1 N_SERVERS=2 MAXREQ=64 python3 serve.py  (runs=2) ===
+제출 폴더: ['.gitignore', '.ipynb_checkpoints/team-checkpoint.yaml', 'EXPERIMENTS.md', 'EXPERIMENTS_eng.md', 'README.md', 'REPORT_body.md', 'SUBMIT_LOG.md', 'ar.sh', 'ar0.out', 'ar1.out', 'ar2.out', 'ar3.out', 'ar4.out', 'base_cmd.txt', 'best_auto.zip', 'chain10.out', 'chain10.sh', 'chain11.out', 'chain11.sh', 'chain2.out', 'chain2.sh', 'chain3.out', 'chain3.sh', 'chain4.out', 'chain4.sh', 'chain5.out', 'chain5.sh', 'chain6.out', 'chain6.sh', 'chain7.out', 'chain7.sh', 'chain8.out', 'chain8.sh', 'chain9.out', 'chain9.sh', 'chain_ar.sh', 'e00.out', 'exp_eng.sh', 'gravityocr/sglang/python/sglang/srt/layers/logits_processor.py', 'gravityocr/sglang/python/sglang/srt/managers/mm_utils.py', 'gravityocr/sglang/python/sglang/srt/multimodal/glm_vit_graph_runner.py', 'gravityocr/sglang/python/sglang/srt/multimodal/processors/glm4v.py', 'gravityocr/sglang/python/sglang/srt/speculative/ngram_info.py', 'gravityocr/sglang/python/sglang/srt/speculative/selfspec_diffusion_worker.py', 'gravityocr/sglang/python/sglang/srt/speculative/selfspec_fast_attn.py', 'matrix_a.out', 'matrix_a.sh', 'matrix_g.out', 'matrix_g.sh', 'matrix_g2.out', 'matrix_g2.sh', 'out_L1.txt', 'out_L2.txt', 'out_L4.txt', 'out_L4c.txt', 'out_L5.txt', 'out_L6.txt', 'out_L7.txt', 'out_a10.txt', 'out_a11.txt', 'out_a12.txt', 'out_a13.txt', 'out_a14.txt', 'out_a15.txt', 'out_ar0.txt', 'out_ar1.txt', 'out_ar2.txt', 'out_ar3.txt', 'out_ar4.txt', 'out_c5a.txt', 'out_c5b.txt', 'out_e01.txt', 'out_e02.txt', 'out_e03.txt', 'out_e04.txt', 'out_e05.txt', 'out_g1.txt', 'out_g2.txt', 'out_g3.txt', 'out_n0.txt', 'out_o0.txt', 'out_o1.txt', 'out_og1.txt', 'out_og2.txt', 'out_p0.txt', 'out_p1.txt', 'out_s40a.txt', 'out_s40b.txt', 'out_s40c.txt', 'out_s40d.txt', 'out_v0.txt', 'out_v0b.txt', 'out_v1.txt', 'out_v2.txt', 'out_x1.txt', 'p0.out', 'p1.out', 'pcmp.py', 'prof/arep.py', 'prof/arr.py', 'prof/check_prescale.py', 'prof/fe_bench.py', 'prof/fe_bench2.py', 'prof/fe_report.py', 'prof/lrep.sh', 'prof/rl_report.py', 'prof/spy2.py', 'prof/spy_e01.report', 'prof/spy_e01.txt', 'prof/spy_e02.report', 'prof/spy_e02.txt', 'prof/spy_fe.sh', 'prof/spy_p0.log', 'prof/spy_p0.txt', 'prof/spy_p1.log', 'prof/spy_p1.txt', 'prof/spyfe_ar0.txt', 'prof/spyfe_ar4.txt', 'prof/sq_rlrhmn1z/output/predictions_dev.jsonl', 'prof/sq_rlrhmn1z/output/predictions_test_1.jsonl', 'prof/sq_rlrhmn1z/scoring_program/metadata.yaml', 'prof/sq_rlrhmn1z/scoring_program/rules.json', 'prof/sq_rlrhmn1z/scoring_program/scoring.py', 'prof/sq_rlrhmn1z/scoring_program/trida_metrics.py', 'prof/tracks.py', 'prof/util_g.txt', 'ps.sh', 'q.sh', 'qc.sh', 'quick_eng.py', 'score_quick.py', 'serve.py', 'shelved/flashinfer_backend.SS_SEED_LSE.py', 'srv_cmd.txt', 'sub.sh', 'sub/.times', 'sub/r1.submit.log', 'sub/r1.zip', 'sub/s1_valcache.submit.log', 'sub/s1_valcache.zip', 'team.yaml', 'verify_v.out', 'verify_v.sh']
+
+==========
+== CUDA ==
+==========
+
+CUDA Version 12.8.1
+
+Container image Copyright (c) 2016-2023, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+This container image and its contents are governed by the NVIDIA Deep Learning Container License.
+By pulling and using the container, you accept the terms and conditions of this license:
+https://developer.nvidia.com/ngc/nvidia-deep-learning-container-license
+
+A copy of this license is made available in this container at /NGC-DL-CONTAINER-LICENSE for your convenience.
+
+[harness] pinned toolchain unchanged (track2-base)
+[harness] version check OK: {'python': '3.12'}
+[harness] test set locked: the team process cannot read it before handover
+[harness] team-writable folders (emptied before every run): ['/dev/shm', '/run/lock', '/run/nvidia-ctk-hook/0248b95a-fd65-4b3c-bd3f-184a265052f1', '/tmp', '/var/tmp']; files made read-only: 0
+[harness] run 1: starting team process (untimed load)

@@ -1,0 +1,75 @@
+=== X3 : CPUS=8 SS_MM_VALCACHE=1 LANES=table/formula/text DRAFT_LIST=25,13,9 SRV_TOKENS_LIST=90000,40000,40000 SRV_MEMFRAC=0.95 WARMUP=all WARMUP_FLIP=1 SS_GLM_VIT_SDPA=1 TOKENIZER_WORKERS=1 SS_MM_DEVICE=cpu MAXREQ=96 CONCURRENCY=402 SGLANG_MM_SKIP_COMPUTE_HASH=1 SS_MM_MAXPIX_TEXT=80000 SS_MM_MAXPIX_FORMULA=80000 SS_MM_MAXPIX_TABLE=401408 DRAFT=25 SS_HEAD_IDS=1 ORDER=long MAXTOK_TEXT=1024 MAXTOK_FORMULA=768 MAXTOK_TABLE=1536 MPS=1 N_SERVERS=3 MAXREQ=64 python3 serve.py  (runs=2) ===
+제출 폴더: ['.gitignore', '.ipynb_checkpoints/team-checkpoint.yaml', 'EXPERIMENTS.md', 'EXPERIMENTS_eng.md', 'README.md', 'REPORT_body.md', 'SUBMIT_LOG.md', 'ar.sh', 'ar0.out', 'ar1.out', 'ar2.out', 'ar3.out', 'ar4.out', 'base_cmd.txt', 'best_auto.zip', 'chain10.out', 'chain10.sh', 'chain11.out', 'chain11.sh', 'chain12.out', 'chain12.sh', 'chain13.out', 'chain13.sh', 'chain2.out', 'chain2.sh', 'chain3.out', 'chain3.sh', 'chain4.out', 'chain4.sh', 'chain5.out', 'chain5.sh', 'chain6.out', 'chain6.sh', 'chain7.out', 'chain7.sh', 'chain8.out', 'chain8.sh', 'chain9.out', 'chain9.sh', 'chain_ar.sh', 'e00.out', 'exp_eng.sh', 'gravityocr/sglang/python/sglang/srt/layers/logits_processor.py', 'gravityocr/sglang/python/sglang/srt/managers/mm_utils.py', 'gravityocr/sglang/python/sglang/srt/multimodal/glm_vit_graph_runner.py', 'gravityocr/sglang/python/sglang/srt/multimodal/processors/glm4v.py', 'gravityocr/sglang/python/sglang/srt/speculative/ngram_info.py', 'gravityocr/sglang/python/sglang/srt/speculative/selfspec_diffusion_worker.py', 'gravityocr/sglang/python/sglang/srt/speculative/selfspec_fast_attn.py', 'matrix_a.out', 'matrix_a.sh', 'matrix_g.out', 'matrix_g.sh', 'matrix_g2.out', 'matrix_g2.sh', 'out_A21.txt', 'out_A29.txt', 'out_F1.txt', 'out_L1.txt', 'out_L2.txt', 'out_L4.txt', 'out_L4c.txt', 'out_L5.txt', 'out_L6.txt', 'out_L7.txt', 'out_M1.txt', 'out_M2.txt', 'out_T5.txt', 'out_T7.txt', 'out_X3.txt', 'out_a10.txt', 'out_a11.txt', 'out_a12.txt', 'out_a13.txt', 'out_a14.txt', 'out_a15.txt', 'out_ar0.txt', 'out_ar1.txt', 'out_ar2.txt', 'out_ar3.txt', 'out_ar4.txt', 'out_c5a.txt', 'out_c5b.txt', 'out_e01.txt', 'out_e02.txt', 'out_e03.txt', 'out_e04.txt', 'out_e05.txt', 'out_g1.txt', 'out_g2.txt', 'out_g3.txt', 'out_n0.txt', 'out_o0.txt', 'out_o1.txt', 'out_og1.txt', 'out_og2.txt', 'out_p0.txt', 'out_p1.txt', 'out_s40a.txt', 'out_s40b.txt', 'out_s40c.txt', 'out_s40d.txt', 'out_v0.txt', 'out_v0b.txt', 'out_v1.txt', 'out_v2.txt', 'out_x1.txt', 'p0.out', 'p1.out', 'pcmp.py', 'prof/arep.py', 'prof/arr.py', 'prof/check_prescale.py', 'prof/fe_bench.py', 'prof/fe_bench2.py', 'prof/fe_report.py', 'prof/lrep.sh', 'prof/rl_report.py', 'prof/spy2.py', 'prof/spy_e01.report', 'prof/spy_e01.txt', 'prof/spy_e02.report', 'prof/spy_e02.txt', 'prof/spy_fe.sh', 'prof/spy_p0.log', 'prof/spy_p0.txt', 'prof/spy_p1.log', 'prof/spy_p1.txt', 'prof/spyfe_ar0.txt', 'prof/spyfe_ar4.txt', 'prof/sq_rlrhmn1z/output/predictions_dev.jsonl', 'prof/sq_rlrhmn1z/output/predictions_test_1.jsonl', 'prof/sq_rlrhmn1z/scoring_program/metadata.yaml', 'prof/sq_rlrhmn1z/scoring_program/rules.json', 'prof/sq_rlrhmn1z/scoring_program/scoring.py', 'prof/sq_rlrhmn1z/scoring_program/trida_metrics.py', 'prof/tracks.py', 'prof/util_g.txt', 'ps.sh', 'q.sh', 'qc.sh', 'quick_eng.py', 'score_quick.py', 'serve.py', 'shelved/flashinfer_backend.SS_SEED_LSE.py', 'srv_cmd.txt', 'sub.sh', 'sub/.times', 'sub/r1.submit.log', 'sub/r1.zip', 'sub/s1_valcache.submit.log', 'sub/s1_valcache.zip', 'sub/s2_L6.submit.log', 'sub/s2_L6.zip', 'sub/s3_L4.submit.log', 'sub/s3_L4.zip', 'sub/s4_T7.submit.log', 'sub/s4_T7.zip', 'team.yaml', 'verify_v.out', 'verify_v.sh']
+
+==========
+== CUDA ==
+==========
+
+CUDA Version 12.8.1
+
+Container image Copyright (c) 2016-2023, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+This container image and its contents are governed by the NVIDIA Deep Learning Container License.
+By pulling and using the container, you accept the terms and conditions of this license:
+https://developer.nvidia.com/ngc/nvidia-deep-learning-container-license
+
+A copy of this license is made available in this container at /NGC-DL-CONTAINER-LICENSE for your convenience.
+
+[harness] pinned toolchain unchanged (track2-base)
+[harness] version check OK: {'python': '3.12'}
+[harness] test set locked: the team process cannot read it before handover
+[harness] team-writable folders (emptied before every run): ['/dev/shm', '/run/lock', '/run/nvidia-ctk-hook/50059072-9869-4bca-b33d-d66e16d456c4', '/tmp', '/var/tmp']; files made read-only: 0
+[harness] run 1: starting team process (untimed load)
+[harness] run 1: test wall time 3.572 s
+[harness] run 2: starting team process (untimed load)
+[harness] run 2: test wall time 3.539 s
+[harness] QUICK wall time (median of 2): 3.556 s  runs=['3.572', '3.539']
+--- team log ---
+[ss-mm] n=200 최근 100건 평균: load=2.6ms lock대기=0.0ms proc=2.5ms rope+pack=0.3ms | 구간 0.74s = 135 req/s, 동시 최대 1
+[ss-vit-graph] usage: calls=10 replay=10 eager_list=0 eager_orig=0
+[ss-vit-graph] usage: calls=100 replay=100 eager_list=0 eager_orig=0
+[ss-vit-graph] usage: calls=100 replay=100 eager_list=0 eager_orig=0
+[reference] warm-up(flip=1) pass 1/1 on 402 dev crops: 7.9 s
+[reference] [stats] warmup-1: n=402 total=7.91s order=long conc=402 servers=3 tokens=72728 tok/s=9189 retried=0 empty=0 maxtok=4096/{'text': 1024, 'formula': 768, 'table': 1536}
+[reference] [stats] 완료 시점: 50%=4.38s 90%=6.78s 95%=7.04s 99%=7.62s 100%=7.90s  (90%~100% 구간이 길면 꼬리가 병목)
+[reference] [stats] text     n=210 지연 평균=5.03s 중앙=5.19s 최대=7.24s | 토큰 합=36576 평균=174 최대=1024 | 마지막 완료=7.90s
+[reference] [stats] formula  n=129 지연 평균=2.34s 중앙=2.47s 최대=4.29s | 토큰 합=7522 평균=58 최대=768 | 마지막 완료=5.50s
+[reference] [stats] table    n= 63 지연 평균=4.09s 중앙=3.97s 최대=6.32s | 토큰 합=28630 평균=454 최대=1536 | 마지막 완료=6.41s
+[reference] [stats] server 0: n=63 토큰 합=28630 마지막 완료=6.41s (window=0)
+[reference] [stats] server 1: n=129 토큰 합=7522 마지막 완료=5.50s (window=0)
+[reference] [stats] server 2: n=210 토큰 합=36576 마지막 완료=7.90s (window=0)
+[reference] [stats] 늦게 끝난 크롭: ko-text-0225 task=text 시작=0.66s 끝=7.90s 토큰=1024
+[reference] [stats] 늦게 끝난 크롭: ko-text-0132 task=text 시작=0.56s 끝=7.75s 토큰=1024
+[reference] [stats] 늦게 끝난 크롭: ko-text-0201 task=text 시작=0.63s 끝=7.75s 토큰=1024
+[reference] [stats] 늦게 끝난 크롭: shot-text-003 task=text 시작=0.68s 끝=7.72s 토큰=1024
+[reference] [stats] 늦게 끝난 크롭: ko-text-0109 task=text 시작=0.54s 끝=7.62s 토큰=1024
+[reference] [stats] 늦게 끝난 크롭: aihub479-M_HA_h1_1022_00093-06 task=text 시작=0.68s 끝=7.62s 토큰=1024
+[reference] [stats] 늦게 끝난 크롭: ko-text-0146 task=text 시작=0.58s 끝=7.61s 토큰=1024
+[reference] [stats] 늦게 끝난 크롭: odb-page-e13fef95-c179-4a0f-94f9-1cc970aab788-box_id_2 task=text 시작=0.91s 끝=7.52s 토큰=303
+[ss-mm] n=100 최근 100건 평균: load=3.4ms lock대기=0.0ms proc=11.8ms rope+pack=0.4ms | 구간 8.33s = 12 req/s, 동시 최대 1
+[ss-mm] n=200 최근 100건 평균: load=2.0ms lock대기=0.0ms proc=2.5ms rope+pack=0.3ms | 구간 7.03s = 14 req/s, 동시 최대 1
+[ss-mm] n=300 최근 100건 평균: load=3.7ms lock대기=0.0ms proc=3.0ms rope+pack=0.3ms | 구간 6.94s = 14 req/s, 동시 최대 1
+[ss-vit-graph] usage: calls=100 replay=91 eager_list=9 eager_orig=0
+[ss-mm] n=400 최근 100건 평균: load=3.4ms lock대기=0.0ms proc=2.4ms rope+pack=0.3ms | 구간 0.82s = 121 req/s, 동시 최대 1
+[reference] [stats] 1-test: n=402 total=3.57s order=long conc=402 servers=3 tokens=50920 tok/s=14266 retried=0 empty=0 maxtok=4096/{'text': 1024, 'formula': 768, 'table': 1536}
+[reference] [stats] 완료 시점: 50%=2.32s 90%=3.19s 95%=3.26s 99%=3.39s 100%=3.55s  (90%~100% 구간이 길면 꼬리가 병목)
+[reference] [stats] text     n=210 지연 평균=2.41s 중앙=2.65s 최대=3.45s | 토큰 합=15443 평균=74 최대=335 | 마지막 완료=3.55s
+[reference] [stats] formula  n=129 지연 평균=1.65s 중앙=1.81s 최대=2.24s | 토큰 합=6040 평균=47 최대=221 | 마지막 완료=2.46s
+[reference] [stats] table    n= 63 지연 평균=2.20s 중앙=2.23s 최대=2.68s | 토큰 합=29437 평균=467 최대=1429 | 마지막 완료=2.73s
+[reference] [stats] server 0: n=63 토큰 합=29437 마지막 완료=2.73s (window=0)
+[reference] [stats] server 1: n=129 토큰 합=6040 마지막 완료=2.46s (window=0)
+[reference] [stats] server 2: n=210 토큰 합=15443 마지막 완료=3.55s (window=0)
+[reference] [stats] 늦게 끝난 크롭: odb-page-e13fef95-c179-4a0f-94f9-1cc970aab788-box_id_2 task=text 시작=0.17s 끝=3.55s 토큰=335
+[reference] [stats] 늦게 끝난 크롭: ko-text-0146 task=text 시작=0.08s 끝=3.53s 토큰=266
+[reference] [stats] 늦게 끝난 크롭: ko-text-0064 task=text 시작=0.06s 끝=3.47s 토큰=297
+[reference] [stats] 늦게 끝난 크롭: odb-docstructbench_llm-raw-scihub-o.O-chem.200700133.pdf_6-4 task=text 시작=0.13s 끝=3.46s 토큰=277
+[reference] [stats] 늦게 끝난 크롭: odb-yanbaopptmerge_d346b889f1d85c61950a71d4b0ac2752.pdf_89-4 task=text 시작=0.16s 끝=3.39s 토큰=244
+[reference] [stats] 늦게 끝난 크롭: odb-docstructbench_llm-raw-scihub-o.O-j.1365-2117.2002.00179.x.pdf_10-3 task=text 시작=0.16s 끝=3.36s 토큰=204
+[reference] [stats] 늦게 끝난 크롭: odb-exam_paper_en-file-putnam-archive_2002_Solutions_2002s_page_004-15 task=text 시작=0.13s 끝=3.33s 토큰=195
+[reference] [stats] 늦게 끝난 크롭: odb-magazine_TheEconomist.2024.03.02_page_075-4 task=text 시작=0.17s 끝=3.33s 토큰=143
+[2026-11-19 20:54:32] SIGQUIT received. signum=None, frame=None. It usually means one child failed.
+[2026-11-19 20:54:33] SIGQUIT received. signum=None, frame=None. It usually means one child failed.
+[2026-11-19 20:54:33] SIGQUIT received. signum=None, frame=None. It usually means one child failed.
+--- 기록 (230초 소요) ---
+| X3 (quick) | `CPUS=8 SS_MM_VALCACHE=1 LANES=table/formula/text DRAFT_LIST=25,13,9 SRV_TOKENS_LIST=90000,40000,40000 SRV_MEMFRAC=0.95 WARMUP=all WARMUP_FLIP=1 SS_GLM_VIT_SDPA=1 TOKENIZER_WORKERS=1 SS_MM_DEVICE=cpu MAXREQ=96 CONCURRENCY=402 SGLANG_MM_SKIP_COMPUTE_HASH=1 SS_MM_MAXPIX_TEXT=80000 SS_MM_MAXPIX_FORMULA=80000 SS_MM_MAXPIX_TABLE=401408 DRAFT=25 SS_HEAD_IDS=1 ORDER=long MAXTOK_TEXT=1024 MAXTOK_FORMULA=768 MAXTOK_TABLE=1536 MPS=1 N_SERVERS=3 MAXREQ=64 python3 serve.py` | 3.556 | 3.57 / 3.54 | - | - | - | - | 20:56 |
+로그: /home/shadeform/runs/q_X3/output/
