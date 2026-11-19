@@ -1,0 +1,4 @@
+[harness] QUICK wall time (median of 3): 4.829 s  runs=['4.829', '4.823', '4.834']
+[harness] QUICK wall time (median of 3): 4.023 s  runs=['4.023', '4.273', '3.994']
+[harness] QUICK wall time (median of 3): 3.946 s  runs=['3.918', '3.946', '4.035']
+[harness] QUICK wall time (median of 3): 4.048 s  runs=['4.060', '4.048', '4.038']

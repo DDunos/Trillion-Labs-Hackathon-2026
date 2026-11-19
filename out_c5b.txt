@@ -20,3 +20,5 @@ A copy of this license is made available in this container at /NGC-DL-CONTAINER-
 [harness] test set locked: the team process cannot read it before handover
 [harness] team-writable folders (emptied before every run): ['/dev/shm', '/run/lock', '/run/nvidia-ctk-hook/c9d4bba4-ecc6-4592-a6c2-2184c7805f56', '/tmp', '/var/tmp']; files made read-only: 0
 [harness] run 1: starting team process (untimed load)
+[harness] run 1: test wall time 3.694 s
+[harness] run 2: starting team process (untimed load)

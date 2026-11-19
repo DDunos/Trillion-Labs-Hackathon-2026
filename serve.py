@@ -125,6 +125,8 @@ def start_server(idx=0, prebuilt=None):
             env[k] = "0"
         for k in ("SS_MM_SCALE", "SS_MM_SCALE_TEXT", "SS_MM_SCALE_FORMULA", "SS_MM_SCALE_TABLE"):
             env[k] = "1"
+    if _per_server("DRAFT_LIST", idx):      # DRAFT_LIST="25,13": 서버별 드래프트 길이 (LANES 와 같이 써서 과제별 K 를 준다)
+        env["DRAFT"] = _per_server("DRAFT_LIST", idx)
     if _per_server("MAXREQ_LIST", idx) or os.environ.get("MAXREQ"):
         env["MAXREQ"] = _per_server("MAXREQ_LIST", idx) or os.environ["MAXREQ"]
     # Your gravityocr/ (trida-stack's inference/gravityocr/, edited; a full copy or only the files you changed): its
