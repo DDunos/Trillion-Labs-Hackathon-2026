@@ -1,0 +1,22 @@
+=== ar1 : CPUS=8 SS_SCHED_PROF=1 SS_MM_THREADS=2 SS_MM_LOCK=1 WARMUP=all WARMUP_FLIP=1 SS_GLM_VIT_SDPA=1 TOKENIZER_WORKERS=1 SS_MM_DEVICE=cpu MAXREQ=96 CONCURRENCY=402 SGLANG_MM_SKIP_COMPUTE_HASH=1 SS_MM_MAXPIX_TEXT=80000 SS_MM_MAXPIX_FORMULA=80000 SS_MM_MAXPIX_TABLE=401408 DRAFT=25 SS_HEAD_IDS=1 ORDER=long MAXTOK_TEXT=1024 MAXTOK_FORMULA=768 MAXTOK_TABLE=1536 MPS=1 N_SERVERS=2 MAXREQ=64 python3 serve.py  (runs=2) ===
+제출 폴더: ['.gitignore', '.ipynb_checkpoints/team-checkpoint.yaml', 'EXPERIMENTS.md', 'EXPERIMENTS_eng.md', 'README.md', 'ar.sh', 'ar0.out', 'ar1.out', 'base_cmd.txt', 'e00.out', 'exp_eng.sh', 'gravityocr/sglang/python/sglang/srt/layers/logits_processor.py', 'gravityocr/sglang/python/sglang/srt/managers/mm_utils.py', 'gravityocr/sglang/python/sglang/srt/multimodal/glm_vit_graph_runner.py', 'gravityocr/sglang/python/sglang/srt/multimodal/processors/glm4v.py', 'gravityocr/sglang/python/sglang/srt/speculative/ngram_info.py', 'gravityocr/sglang/python/sglang/srt/speculative/selfspec_diffusion_worker.py', 'gravityocr/sglang/python/sglang/srt/speculative/selfspec_fast_attn.py', 'matrix_a.out', 'matrix_a.sh', 'matrix_g.out', 'matrix_g.sh', 'matrix_g2.out', 'matrix_g2.sh', 'out_a10.txt', 'out_a11.txt', 'out_a12.txt', 'out_a13.txt', 'out_a14.txt', 'out_a15.txt', 'out_ar0.txt', 'out_ar1.txt', 'out_e01.txt', 'out_e02.txt', 'out_e03.txt', 'out_e04.txt', 'out_e05.txt', 'out_g1.txt', 'out_g2.txt', 'out_g3.txt', 'pcmp.py', 'prof/arep.py', 'prof/check_prescale.py', 'prof/fe_report.py', 'prof/rl_report.py', 'prof/spy2.py', 'prof/spy_e01.report', 'prof/spy_e01.txt', 'prof/spy_e02.report', 'prof/spy_e02.txt', 'prof/spy_fe.sh', 'prof/spyfe_ar0.txt', 'prof/sq_rlrhmn1z/output/predictions_dev.jsonl', 'prof/sq_rlrhmn1z/output/predictions_test_1.jsonl', 'prof/sq_rlrhmn1z/scoring_program/metadata.yaml', 'prof/sq_rlrhmn1z/scoring_program/rules.json', 'prof/sq_rlrhmn1z/scoring_program/scoring.py', 'prof/sq_rlrhmn1z/scoring_program/trida_metrics.py', 'prof/util_g.txt', 'q.sh', 'qc.sh', 'quick_eng.py', 'score_quick.py', 'serve.py', 'shelved/flashinfer_backend.SS_SEED_LSE.py', 'team.yaml']
+
+==========
+== CUDA ==
+==========
+
+CUDA Version 12.8.1
+
+Container image Copyright (c) 2016-2023, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+This container image and its contents are governed by the NVIDIA Deep Learning Container License.
+By pulling and using the container, you accept the terms and conditions of this license:
+https://developer.nvidia.com/ngc/nvidia-deep-learning-container-license
+
+A copy of this license is made available in this container at /NGC-DL-CONTAINER-LICENSE for your convenience.
+
+[harness] pinned toolchain unchanged (track2-base)
+[harness] version check OK: {'python': '3.12'}
+[harness] test set locked: the team process cannot read it before handover
+[harness] team-writable folders (emptied before every run): ['/dev/shm', '/run/lock', '/run/nvidia-ctk-hook/70052bc9-95ee-43ec-ae4d-e10c675e5a84', '/tmp', '/var/tmp']; files made read-only: 0
+[harness] run 1: starting team process (untimed load)

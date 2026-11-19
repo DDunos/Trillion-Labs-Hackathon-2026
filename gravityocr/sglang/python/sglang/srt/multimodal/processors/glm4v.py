@@ -64,6 +64,48 @@ _SS_MM_RESIZE_ON = any(v > 0 for v in _SS_MM_MAXPIX_BY_TASK.values()) or any(
 )
 
 
+#   SS_MM_VALCACHE=1 (기본 0 = 끔): HF 프로세서가 호출마다 하는 kwargs 검증에서, 검증용 클래스를 한 번만 만든다.
+#       transformers 의 ProcessorMixin._merge_kwargs 는 호출마다 huggingface_hub.dataclasses.validate_typed_dict 를 부르고,
+#       그 함수는 매번 TypedDict 를 make_dataclass 로 새 dataclass 로 바꾼다(내부에서 exec 로 __init__/__repr__/__eq__ 를
+#       생성. exec 마다 filelock 의 감사 훅도 돈다). 요청마다 같은 필드로 같은 클래스를 다시 만드는 일이라, 필드 구성이
+#       같으면 처음 만든 클래스를 다시 쓴다. 검증 자체(strict_cls(**data))는 매번 그대로 수행한다. 모델 입력은 바뀌지 않는다.
+_SS_MM_VALCACHE = os.environ.get("SS_MM_VALCACHE", "0") == "1"
+
+
+def _ss_install_valcache():
+    try:
+        import huggingface_hub.dataclasses as _hd
+
+        orig = _hd._build_strict_cls_from_typed_dict
+        if getattr(orig, "_ss_cached", False):
+            return
+        cache = {}
+
+        def cached(schema):
+            try:
+                ann = schema.__annotations__
+                key = (schema.__name__, getattr(schema, "__total__", True), tuple((k, id(v)) for k, v in ann.items()))
+            except Exception:
+                return orig(schema)
+            hit = cache.get(key)
+            if hit is None:
+                # 키에 쓴 id() 가 재사용되지 않도록 주석 객체들을 함께 붙잡아 둔다
+                hit = cache[key] = (orig(schema), tuple(ann.values()))
+                if len(cache) in (1, 2, 4, 8, 16, 64):
+                    print(f"[ss-mm] valcache: {len(cache)} strict class(es) built ({schema.__name__}, {len(ann)} fields)", flush=True)
+            return hit[0]
+
+        cached._ss_cached = True
+        _hd._build_strict_cls_from_typed_dict = cached
+        print("[ss-mm] valcache ON: validate_typed_dict reuses its strict dataclass per field set", flush=True)
+    except Exception as e:      # 내부 이름이 바뀐 버전이면 그대로 둔다
+        print(f"[ss-mm] valcache OFF: {e!r}", flush=True)
+
+
+if _SS_MM_VALCACHE:
+    _ss_install_valcache()
+
+
 def _ss_task(input_text):
     if isinstance(input_text, str):
         if "Table Recognition" in input_text:
