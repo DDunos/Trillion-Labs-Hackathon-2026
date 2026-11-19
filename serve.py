@@ -1,0 +1,235 @@
+"""Track 2 reference team: plain GravityOCR, as trida-stack serves it. Its test score is the baseline.
+
+Starts trida-stack's inference/gravityocr/serve.sh (patched SGLang, self-speculative decoding, FAST=1) on loopback,
+warms it up on a few dev crops, signals READY, then answers each job by sending every crop concurrently to
+/v1/chat/completions with the task prompt, temperature 0 and max_tokens 4096 (trida-stack's documented request).
+
+Teams start from this file. Settings (environment): MODE (self-spec | causal), CONCURRENCY, MAXREQ, TOKENIZER_WORKERS.
+"""
+import base64
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+WORK = os.environ["TRACK2_DIR"]
+DEV = os.environ.get("TRACK2_DEV_DIR", "")
+PORT = 30000
+URL = f"http://127.0.0.1:{PORT}"
+CONCURRENCY = int(os.environ.get("CONCURRENCY", "48"))   # self-spec's default --max-running-requests
+MAX_TOKENS = 4096
+# --- instrumented variant (x00): 기본값은 레퍼런스와 동일하게 동작한다 ---
+ORDER = os.environ.get("ORDER", "manifest")     # manifest | task (table, formula, text 순) | size (파일 큰 순)
+RETRIES = int(os.environ.get("RETRIES", "2"))   # 실패한 크롭 재시도 횟수 (빈 답은 0점이라 표 1개 실패 = -1.6점)
+TASK_RANK = {"table": 0, "formula": 1, "text": 2}
+WARMUP = os.environ.get("WARMUP", str(2 * CONCURRENCY))   # 워밍업 크롭 수, 또는 "all" (dev 전체)
+WARMUP_PASSES = int(os.environ.get("WARMUP_PASSES", "1"))
+WARMUP_FLIP = os.environ.get("WARMUP_FLIP", "0") == "1"   # 워밍업 이미지를 180도 돌려 보낸다 (캐시 편향 제거)
+# 돌린 이미지는 글자로 읽히지 않아 모델이 max_tokens 까지 같은 말을 반복하는 일이 있다. 워밍업에서만 상한을 낮춘다.
+WARMUP_MAXTOK = int(os.environ.get("WARMUP_MAXTOK", "1536"))
+
+
+def log(msg):
+    print(f"[reference] {msg}", flush=True)
+
+
+HERE = os.path.dirname(os.path.abspath(__file__))   # your folder (the unzipped submission)
+SGLANG = os.environ.get("SGLANG_SRC", "/opt/sglang")
+TRIDA_GOCR = os.path.join(os.environ.get("TRIDA_STACK", "/opt/trida-stack"), "inference", "gravityocr")
+
+
+def own(name, stock):
+    """Your copy of `name` in your folder if there is one, else the base image's (README, "Change the inference code
+    and weights"): weights/ (model folder), gravityocr/ (your copy of trida-stack's inference/gravityocr/)."""
+    mine = os.path.join(HERE, name)
+    return mine if os.path.exists(mine) else stock
+
+
+def build_sglang():
+    """SGLang as trida-stack's sglang/setup.sh builds it, from YOUR gravityocr/sglang/ where you have a file and the
+    image's otherwise: SGLang 0.5.10 (from the image's git history; no network) + gravityocr_selfspec.patch + the
+    python/ files (the image's, then yours on top). Untimed (load phase), a few seconds. Returns the folder to put
+    first on PYTHONPATH."""
+    stock = os.path.join(TRIDA_GOCR, "sglang")
+    base = open(own("gravityocr/sglang/BASE_COMMIT.txt", os.path.join(stock, "BASE_COMMIT.txt"))).read().split()[0]
+    patch = own("gravityocr/sglang/gravityocr_selfspec.patch", os.path.join(stock, "gravityocr_selfspec.patch"))
+    out = os.path.join(os.environ["HOME"], "sglang-build")
+    subprocess.run(["rm", "-rf", out], check=True)
+    os.makedirs(out)
+    subprocess.run(f"git --git-dir={SGLANG}/.git archive {base} python/sglang | tar x -C {out}", shell=True, check=True)
+    subprocess.run(["git", "apply", "--include=python/sglang/*", patch], cwd=out, check=True)
+    version = os.path.join(SGLANG, "python", "sglang", "_version.py")   # written at install, not in git
+    if os.path.exists(version):
+        subprocess.run(["cp", version, os.path.join(out, "python", "sglang")], check=True)
+    for files in (os.path.join(stock, "python"), own("gravityocr/sglang/python", None)):
+        if files and os.path.isdir(files):
+            subprocess.run(["cp", "-r", files + "/.", os.path.join(out, "python")], check=True)
+    log(f"built SGLang: base {base[:7]} + patch {patch} + python/ files (image's, then {HERE}/gravityocr/sglang/python)")
+    return os.path.join(out, "python")
+
+
+def start_server():
+    env = dict(os.environ)
+    env.update({
+        "VBIN": os.path.join(SGLANG, ".venv-sglang", "bin"),
+        "CKPT": own("weights", os.environ.get("GRAVITYOCR_WEIGHTS", "/opt/gravityocr/weights")),
+        "MODE": os.environ.get("MODE", "self-spec"),
+        "FAST": "1",
+        "PORT": str(PORT),
+        "SKIP_PREFLIGHT": "1",        # serve.sh only accepts Hopper (9.0); the L40S is 8.9
+        "HF_HOME": os.path.join(os.environ["HOME"], ".cache", "huggingface"),
+    })
+    # One tokenizer worker (serve.sh's default since trida-stack v0.2.0): with two, the server dropped connections
+    # on the L40S under load (68 dev crops lost). Kept explicit so an older serve.sh behaves the same.
+    env["TOKENIZER_WORKERS"] = os.environ.get("TOKENIZER_WORKERS", "1")
+    if os.environ.get("MAXREQ"):
+        env["MAXREQ"] = os.environ["MAXREQ"]
+    # Your gravityocr/ (trida-stack's inference/gravityocr/, edited; a full copy or only the files you changed): its
+    # serve.sh runs, and with a gravityocr/sglang/ SGLang is rebuilt from it (any file you lack comes from the image)
+    # and the server and every process it starts import that build before the image's.
+    sglang = "base image"
+    if own("gravityocr/sglang", None):
+        sglang = build_sglang()
+        env["PYTHONPATH"] = sglang + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    script = own("gravityocr/serve.sh", os.path.join(TRIDA_GOCR, "serve.sh"))
+    log(f"starting {script} MODE={env['MODE']} FAST=1 CKPT={env['CKPT']} sglang={sglang}")
+    return subprocess.Popen(["bash", script], env=env, start_new_session=True)
+
+
+def wait_ready(server, timeout=840):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if server.poll() is not None:
+            sys.exit(f"[reference] server exited with code {server.returncode}")
+        try:
+            with urllib.request.urlopen(f"{URL}/v1/models", timeout=5) as r:
+                if r.status == 200:
+                    return
+        except Exception:
+            pass
+        time.sleep(2)
+    sys.exit("[reference] server not ready in time")
+
+
+def _flipped_png(image_path):
+    """워밍업 전용: 같은 크기의 다른 그림(180도 회전)을 만든다. 패치 격자와 시퀀스 길이는 실제 크롭과 같아서
+    커널, 그래프, 메모리 풀은 똑같이 데워지지만, 내용이 달라 서버의 접두부 캐시에는 본 크롭이 남지 않는다.
+    로컬에서는 dev 가 test 역할을 겸하므로, 이게 없으면 워밍업한 크롭이 측정 구간에서 캐시에 맞아 시간이 낙관적으로 나온다."""
+    import io
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.open(image_path).transpose(Image.ROTATE_180).save(buf, format="PNG", compress_level=1)
+    return buf.getvalue()
+
+
+def ocr(image_path, prompt, flip=False):
+    raw = _flipped_png(image_path) if flip else open(image_path, "rb").read()
+    b64 = base64.b64encode(raw).decode()
+    body = {"model": "glm-ocr", "temperature": 0.0, "max_tokens": WARMUP_MAXTOK if flip else MAX_TOKENS,
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+                {"type": "text", "text": prompt}]}]}
+    req = urllib.request.Request(f"{URL}/v1/chat/completions", data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=600) as r:
+        out = json.loads(r.read())
+    return out["choices"][0]["message"]["content"] or "", (out.get("usage") or {}).get("completion_tokens", 0)
+
+
+def run_manifest(folder, limit=None, stats=None, flip=False):
+    t_start = time.monotonic()
+    items = [json.loads(l) for l in open(os.path.join(folder, "manifest.jsonl")) if l.strip()][:limit]
+    if ORDER == "task":      # 긴 출력(표)부터 보내 꼬리 시간을 줄인다. sort 는 안정 정렬이라 과제 안 순서는 유지
+        items.sort(key=lambda m: TASK_RANK.get(m.get("task"), 3))
+    elif ORDER == "size":
+        items.sort(key=lambda m: -os.path.getsize(os.path.join(folder, m["image"])))
+    rows = []
+
+    def one(m):
+        t0 = time.monotonic()
+        text, toks, tries = "", 0, 0
+        for tries in range(1, RETRIES + 2):
+            try:
+                text, toks = ocr(os.path.join(folder, m["image"]), m["prompt"], flip)
+                break
+            except Exception as e:  # one bad crop must not sink the job
+                log(f"crop {m['id']} failed (try {tries}): {e}")
+        t1 = time.monotonic()
+        rows.append((m["id"], m.get("task", "?"), t0 - t_start, t1 - t_start, toks, tries, len(text)))
+        return m["id"], text
+
+    with ThreadPoolExecutor(CONCURRENCY) as pool:
+        results = list(pool.map(one, items))
+    if stats is not None:
+        stats["rows"], stats["total"] = rows, time.monotonic() - t_start
+    return results
+
+
+def report(name, stats):
+    """DONE 을 만든 뒤에 호출한다 (시계 밖). team_process_*.log 에 한눈에 볼 요약을 남긴다."""
+    rows, total = stats["rows"], stats["total"]
+    if not rows:
+        return
+    ends = sorted(r[3] for r in rows)
+    pct = lambda p: ends[min(len(ends) - 1, int(len(ends) * p))]
+    toks = sum(r[4] for r in rows)
+    log(f"[stats] {name}: n={len(rows)} total={total:.2f}s order={ORDER} conc={CONCURRENCY} "
+        f"tokens={toks} tok/s={toks / total:.0f} retried={sum(1 for r in rows if r[5] > 1)} "
+        f"empty={sum(1 for r in rows if r[6] == 0)}")
+    log(f"[stats] 완료 시점: 50%={pct(0.5):.2f}s 90%={pct(0.9):.2f}s 95%={pct(0.95):.2f}s 99%={pct(0.99):.2f}s "
+        f"100%={ends[-1]:.2f}s  (90%~100% 구간이 길면 꼬리가 병목)")
+    for task in ("text", "formula", "table"):
+        tr = [r for r in rows if r[1] == task]
+        if not tr:
+            continue
+        lat = sorted(r[3] - r[2] for r in tr)
+        tk = [r[4] for r in tr]
+        log(f"[stats] {task:8s} n={len(tr):3d} 지연 평균={sum(lat) / len(lat):.2f}s 중앙={lat[len(lat) // 2]:.2f}s "
+            f"최대={lat[-1]:.2f}s | 토큰 합={sum(tk)} 평균={sum(tk) / len(tk):.0f} 최대={max(tk)} "
+            f"| 마지막 완료={max(r[3] for r in tr):.2f}s")
+    for r in sorted(rows, key=lambda r: -r[3])[:8]:
+        log(f"[stats] 늦게 끝난 크롭: {r[0]} task={r[1]} 시작={r[2]:.2f}s 끝={r[3]:.2f}s 토큰={r[4]}")
+
+
+def main():
+    server = start_server()
+    try:
+        wait_ready(server)
+        if DEV and os.path.exists(os.path.join(DEV, "manifest.jsonl")):
+            n_warm = len(open(os.path.join(DEV, "manifest.jsonl")).read().split("\n")) if WARMUP == "all" else int(WARMUP)
+            for p in range(WARMUP_PASSES):   # 로드 단계(시계 밖). 준비 제한 300초 안에 끝나야 한다
+                t, st = time.monotonic(), {}
+                run_manifest(DEV, limit=n_warm, stats=st, flip=WARMUP_FLIP)
+                log(f"warm-up(flip={int(WARMUP_FLIP)}) pass {p + 1}/{WARMUP_PASSES} on {len(st['rows'])} dev crops: {time.monotonic() - t:.1f} s")
+                report(f"warmup-{p + 1}", st)
+        open(os.path.join(WORK, "READY"), "w").close()
+        jobs, seen = os.path.join(WORK, "jobs"), set()
+        while not os.path.exists(os.path.join(WORK, "STOP")):
+            for name in sorted(os.listdir(jobs), key=lambda s: int(s.split("-")[0])):
+                if name in seen:
+                    continue
+                job = os.path.join(jobs, name)
+                t = time.monotonic()
+                stats = {}
+                results = run_manifest(job, stats=stats)
+                with open(os.path.join(job, "predictions.jsonl"), "w") as f:
+                    for cid, text in results:
+                        f.write(json.dumps({"id": cid, "text": text}, ensure_ascii=False) + "\n")
+                open(os.path.join(job, "DONE"), "w").close()
+                log(f"{name}: {len(results)} crops in {time.monotonic() - t:.2f} s")
+                report(name, stats)
+                seen.add(name)
+            time.sleep(0.001)
+    finally:
+        try:
+            os.killpg(server.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+
+if __name__ == "__main__":
+    main()
