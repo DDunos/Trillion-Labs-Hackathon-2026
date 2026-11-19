@@ -53,10 +53,12 @@ SRV_WINDOW = int(os.environ.get("SRV_WINDOW", "0"))
 #   토큰인 표가 짧은 요청 수십 개와 한 배치에 묶여 있으면 그 표가 전체 시간을 정한다. 표만 모으면 다른 표가 끝날수록 배치가
 #   작아져서 긴 표의 라운드가 빨라진다. 적히지 않은 과제는 번갈아 배정한다.
 #   MAXREQ_LIST="32,96", TW_LIST="1,2": 서버별 실행 한도와 전처리 워커 수 (없으면 MAXREQ, TOKENIZER_WORKERS).
+#   한 과제를 여러 서버에 적으면("table/text,formula/text,formula") 그 서버들에 번갈아 보낸다.
+#   SRV_TOKENS_LIST="90000,40000,40000": 서버별 KV 풀 크기 (없으면 SRV_TOKENS).
 LANES = {}
 for _i, _grp in enumerate(g for g in os.environ.get("LANES", "").replace(";", "/").split("/") if g.strip()):
     for _t in _grp.split(","):
-        LANES[_t.strip()] = _i % N_SERVERS
+        LANES.setdefault(_t.strip(), []).append(_i % N_SERVERS)
 
 
 def _per_server(name, idx):
@@ -125,7 +127,7 @@ def start_server(idx=0, prebuilt=None):
     if N_SERVERS > 1:
         env["MEMFRAC"] = os.environ.get("SRV_MEMFRAC", "0.85")
         env["EXTRA_ARGS"] = (os.environ.get("EXTRA_ARGS", "") + " --max-total-tokens "
-                             + os.environ.get("SRV_TOKENS", "120000")).strip()
+                             + (_per_server("SRV_TOKENS_LIST", idx) or os.environ.get("SRV_TOKENS", "120000"))).strip()
     elif os.environ.get("SRV_MEMFRAC"):
         env["MEMFRAC"] = os.environ["SRV_MEMFRAC"]
     sglang = "base image"
@@ -201,8 +203,15 @@ def run_manifest(folder, limit=None, stats=None, flip=False):
     elif ORDER == "size":
         items.sort(key=lambda m: -os.path.getsize(os.path.join(folder, m["image"])))
     rows = []
+    lane_n = {}
     for k, m in enumerate(items):          # 서버 배정: 보내는 순서대로 번갈아 (과제가 서버마다 고르게 섞인다)
-        m["_srv"] = LANES.get(m.get("task"), k % N_SERVERS)     # LANES 가 있으면 과제별 전용 서버
+        lane = LANES.get(m.get("task"))    # LANES 가 있으면 과제별 전용 서버(들)
+        if lane:
+            j = lane_n.get(m.get("task"), 0)
+            lane_n[m.get("task")] = j + 1
+            m["_srv"] = lane[j % len(lane)]
+        else:
+            m["_srv"] = k % N_SERVERS
 
     def one(m):
         t0 = time.monotonic()
