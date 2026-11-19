@@ -55,7 +55,13 @@ _SS_MM_SCALE_BY_TASK = {
 }
 _SS_MM_SCALE_MINPIX = int(os.environ.get("SS_MM_SCALE_MINPIX", "0") or 0)
 _SS_MM_MAXPIX = int(os.environ.get("SS_MM_MAXPIX", "0") or 0)
-_SS_MM_RESIZE_ON = _SS_MM_MAXPIX > 0 or any(v < 1.0 for v in _SS_MM_SCALE_BY_TASK.values())
+# 과제별 상한: SS_MM_MAXPIX_TEXT / _TABLE / _FORMULA. 없으면 SS_MM_MAXPIX 를 쓴다.
+_SS_MM_MAXPIX_BY_TASK = {
+    t: int(os.environ.get(f"SS_MM_MAXPIX_{t.upper()}", "") or _SS_MM_MAXPIX) for t in ("text", "table", "formula")
+}
+_SS_MM_RESIZE_ON = any(v > 0 for v in _SS_MM_MAXPIX_BY_TASK.values()) or any(
+    v < 1.0 for v in _SS_MM_SCALE_BY_TASK.values()
+)
 
 
 def _ss_task(input_text):
@@ -67,7 +73,7 @@ def _ss_task(input_text):
     return "text"
 
 
-def _ss_downscale(im, scale):
+def _ss_downscale(im, scale, maxpix=0):
     """PIL 이미지만 줄인다. 결과 크기는 28 의 배수로 맞춰 HF 프로세서의 재샘플링이 한 번 더 일어나지 않게 한다."""
     try:
         w, h = im.size
@@ -76,8 +82,8 @@ def _ss_downscale(im, scale):
     if not hasattr(im, "resize"):
         return im
     s = scale if (scale < 1.0 and w * h > _SS_MM_SCALE_MINPIX) else 1.0
-    if _SS_MM_MAXPIX > 0 and w * h * s * s > _SS_MM_MAXPIX:
-        s = (_SS_MM_MAXPIX / float(w * h)) ** 0.5
+    if maxpix > 0 and w * h * s * s > maxpix:
+        s = (maxpix / float(w * h)) ** 0.5
     if s >= 1.0:
         return im
     from PIL import Image
@@ -120,7 +126,7 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         self._ss_proc_lock = threading.Lock()
         self._ss_stat_lock = threading.Lock()
         self._ss_stat = {"n": 0, "load": 0.0, "wait": 0.0, "proc": 0.0, "rope": 0.0, "t_first": None, "inflight": 0, "max_inflight": 0}
-        print(f"[ss-mm] threads={_SS_MM_THREADS} lock={int(_SS_MM_LOCK)} device={_SS_MM_DEVICE or 'orig(cuda)'} scale={_SS_MM_SCALE_BY_TASK} minpix={_SS_MM_SCALE_MINPIX} maxpix={_SS_MM_MAXPIX} io_workers={os.environ.get('SGLANG_IO_WORKERS', 4)} pid={os.getpid()}", flush=True)
+        print(f"[ss-mm] threads={_SS_MM_THREADS} lock={int(_SS_MM_LOCK)} device={_SS_MM_DEVICE or 'orig(cuda)'} scale={_SS_MM_SCALE_BY_TASK} minpix={_SS_MM_SCALE_MINPIX} maxpix={_SS_MM_MAXPIX_BY_TASK} io_workers={os.environ.get('SGLANG_IO_WORKERS', 4)} pid={os.getpid()}", flush=True)
 
         # GLM-V specific tokens
         self.IMAGE_TOKEN = "<|image|>"
@@ -205,8 +211,9 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         if base_output.videos:
             base_output.videos = request_obj.video_data
         if _SS_MM_RESIZE_ON and base_output.images:
-            _sc = _SS_MM_SCALE_BY_TASK[_ss_task(input_text)]
-            base_output.images = [_ss_downscale(im, _sc) for im in base_output.images]
+            _tk = _ss_task(input_text)
+            _sc, _mp = _SS_MM_SCALE_BY_TASK[_tk], _SS_MM_MAXPIX_BY_TASK[_tk]
+            base_output.images = [_ss_downscale(im, _sc, _mp) for im in base_output.images]
         t1 = time.perf_counter()
         if _SS_MM_LOCK and self._ss_pool is not None:
             self._ss_proc_lock.acquire()
