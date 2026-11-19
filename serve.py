@@ -47,6 +47,20 @@ WARMUP_MAXTOK = int(os.environ.get("WARMUP_MAXTOK", "1536"))
 # 빨리 비는 서버가 더 많이 가져가서 두 서버가 거의 같은 시점에 끝난다. 값은 MAXREQ 보다 넉넉히 크게 잡는다
 # (서버가 전처리해 둔 대기 요청이 항상 남아 있도록).
 SRV_WINDOW = int(os.environ.get("SRV_WINDOW", "0"))
+# LANES: 과제별 전용 서버. "table;text,formula" 이면 표는 서버 0, 텍스트와 수식은 서버 1 로 보낸다 (세미콜론으로 서버 구분).
+#   배경: 한 요청의 지연은 (라운드 수) x (라운드 한 번의 시간)이고, 라운드 시간은 같이 도는 요청 수에 비례한다. 출력이 수천
+#   토큰인 표가 짧은 요청 수십 개와 한 배치에 묶여 있으면 그 표가 전체 시간을 정한다. 표만 모으면 다른 표가 끝날수록 배치가
+#   작아져서 긴 표의 라운드가 빨라진다. 적히지 않은 과제는 번갈아 배정한다.
+#   MAXREQ_LIST="32,96", TW_LIST="1,2": 서버별 실행 한도와 전처리 워커 수 (없으면 MAXREQ, TOKENIZER_WORKERS).
+LANES = {}
+for _i, _grp in enumerate(g for g in os.environ.get("LANES", "").split(";") if g.strip()):
+    for _t in _grp.split(","):
+        LANES[_t.strip()] = _i % N_SERVERS
+
+
+def _per_server(name, idx):
+    vals = [v.strip() for v in os.environ.get(name, "").split(",") if v.strip()]
+    return vals[idx] if idx < len(vals) else None
 
 
 def log(msg):
@@ -101,9 +115,9 @@ def start_server(idx=0, prebuilt=None):
     })
     # One tokenizer worker (serve.sh's default since trida-stack v0.2.0): with two, the server dropped connections
     # on the L40S under load (68 dev crops lost). Kept explicit so an older serve.sh behaves the same.
-    env["TOKENIZER_WORKERS"] = os.environ.get("TOKENIZER_WORKERS", "1")
-    if os.environ.get("MAXREQ"):
-        env["MAXREQ"] = os.environ["MAXREQ"]
+    env["TOKENIZER_WORKERS"] = _per_server("TW_LIST", idx) or os.environ.get("TOKENIZER_WORKERS", "1")
+    if _per_server("MAXREQ_LIST", idx) or os.environ.get("MAXREQ"):
+        env["MAXREQ"] = _per_server("MAXREQ_LIST", idx) or os.environ["MAXREQ"]
     # Your gravityocr/ (trida-stack's inference/gravityocr/, edited; a full copy or only the files you changed): its
     # serve.sh runs, and with a gravityocr/sglang/ SGLang is rebuilt from it (any file you lack comes from the image)
     # and the server and every process it starts import that build before the image's.
@@ -119,7 +133,8 @@ def start_server(idx=0, prebuilt=None):
         env["PYTHONPATH"] = sglang + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     script = own("gravityocr/serve.sh", os.path.join(TRIDA_GOCR, "serve.sh"))
     log(f"starting[{idx}] {script} MODE={env['MODE']} FAST=1 PORT={env['PORT']} CKPT={env['CKPT']} sglang={sglang} "
-        f"MEMFRAC={env.get('MEMFRAC', 'default')} EXTRA_ARGS={env.get('EXTRA_ARGS', '')!r}")
+        f"MEMFRAC={env.get('MEMFRAC', 'default')} EXTRA_ARGS={env.get('EXTRA_ARGS', '')!r} "
+        f"MAXREQ={env.get('MAXREQ', 'default')} TW={env['TOKENIZER_WORKERS']} lanes={LANES or '-'}")
     return subprocess.Popen(["bash", script], env=env, start_new_session=True)
 
 
@@ -186,7 +201,7 @@ def run_manifest(folder, limit=None, stats=None, flip=False):
         items.sort(key=lambda m: -os.path.getsize(os.path.join(folder, m["image"])))
     rows = []
     for k, m in enumerate(items):          # 서버 배정: 보내는 순서대로 번갈아 (과제가 서버마다 고르게 섞인다)
-        m["_srv"] = k % N_SERVERS
+        m["_srv"] = LANES.get(m.get("task"), k % N_SERVERS)     # LANES 가 있으면 과제별 전용 서버
 
     def one(m):
         t0 = time.monotonic()
