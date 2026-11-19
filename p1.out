@@ -1,0 +1,61 @@
+[harness] QUICK wall time (median of 1): 3.804 s  runs=['3.804']
+메인 스레드 표본 934, 일하는 표본 883 (250Hz 기준 3.53s)
+ 32.8%   1160ms  process_batch_result
+          30.2%  ssorMixin.process_batch_result_prefill:147 < Scheduler.process_batch_result:2838 < Scheduler.event_loop_normal:1329
+           0.2%  Socket.send_pyobj:958 < SenderWrapper.send_output:3506 < rocessorMixin.stream_output_generation:1165
+           0.2%  RadixCache._insert_helper:767 < RadixCache.insert:460 < RadixCache.cache_finished_req:491
+           0.1%  essorMixin.process_batch_result_decode:452 < Scheduler.process_batch_result:2831 < Scheduler.event_loop_normal:1329
+           0.1%  RadixCache.cache_finished_req:477 < release_kv_cache:479 < essorMixin.process_batch_result_decode:490
+           0.1%  RadixCache.dec_lock_ref:633 < RadixCache.cache_unfinished_req:560 < ssorMixin.process_batch_result_prefill:194
+ 26.2%    924ms  decode: readback 대기(GPU)
+          13.5%  Event.synchronize:231 < SelfSpecFastCommit._commit_ahead:385 < SelfSpecFastCommit.commit:308
+          12.7%  Event.synchronize:231 < SelfSpecFastCommit.commit:327 < SpecDiffusionWorker._fast_commit_round:996
+ 15.3%    540ms  prefill: 디코더 16층 eager forward (커널 발사)
+           2.0%  UnquantizedLinearMethod.apply:157 < RowParallelLinear.forward:1509 < Module._call_impl:1786
+           0.9%  atch_prefill_module.<locals>.paged_run:717 < atchPrefillWithPagedKVCacheWrapper.run:2402 < PrefillWithPagedKVCacheWrapper.forward:2085
+           0.9%  UnquantizedLinearMethod.apply:157 < ColumnParallelLinear.forward:460 < Module._call_impl:1786
+           0.7%  OpOverloadPacket.__call__:1255 < _set_kv_buffer_impl:103 < MHATokenToKVPool.set_kv_buffer:1021
+           0.6%  FlashInferAttnBackend.forward_extend:846 < AttentionBackend.forward:115 < RadixAttention.forward:127
+           0.5%  TVMFFIJitCompiledFunction.__call__:588 < fused_add_rmsnorm_cute:1038 < fused_add_rmsnorm:253
+ 13.4%    472ms  prefill: ViT 그래프 호출+임베딩 조립(호스트)
+           5.4%  GlmVitGraphRunner._eager_list:590 < GlmVitGraphRunner._run_inner:641 < GlmVitGraphRunner.run:603
+           0.8%  CUDAGraph.replay:141 < GlmVitGraphRunner._replay:682 < GlmVitGraphRunner._run_inner:638
+           0.3%  _get_chunked_embedding_by_item:662 < _get_chunked_prefill_embedding:703 < get_embedding_and_mask:803
+           0.3%  UnquantizedLinearMethod.apply:157 < RowParallelLinear.forward:1509 < Module._call_impl:1786
+           0.3%  onditionalGeneration.get_image_feature:599 < _get_chunked_embedding_by_item:636 < _get_chunked_prefill_embedding:703
+           0.2%  embedding:2542 < UnquantizedEmbeddingMethod.embedding:102 < VocabParallelEmbedding.forward:489
+  3.2%    112ms  decode: verify 발사+commit 호스트
+           0.3%  PreTrainedTokenizerBase.__getattr__:1276 < Req._check_token_based_finish:1108 < Req.check_finished:1183
+           0.3%  _ss_spec_mrope_positions:127 < ardBatch._compute_spec_mrope_positions:794 < ForwardBatch.init_new:653
+           0.2%  CudaLauncher.__call__:712 < JITFunction.run:757 < nterface.__getitem__.<locals>.<lambda>:419
+           0.1%  SelfSpecFastCommit.commit:351 < SpecDiffusionWorker._fast_commit_round:996 < fSpecDiffusionWorker._fulldraft_verify:931
+           0.1%  _ss_spec_mrope_positions:126 < ardBatch._compute_spec_mrope_positions:794 < ForwardBatch.init_new:653
+           0.1%  fSpecDiffusionWorker._fulldraft_verify:898 < ffusionWorker.forward_batch_generation:1202 < Scheduler.run_batch:2738
+  2.3%     80ms  get_next_batch_to_run(선정+filter+merge)
+           0.5%  RadixCache.match_prefix:437 < Req.init_next_round_input:984 < Scheduler._get_new_batch_prefill_raw:2460
+           0.1%  ScheduleBatch.prepare_for_extend:1597 < Scheduler._get_new_batch_prefill_raw:2532 < Scheduler.get_new_batch_prefill:2324
+           0.1%  ScheduleBatch.filter_batch:2223 < Scheduler.update_running_batch:2565 < Scheduler.get_next_batch_to_run:2277
+           0.1%  ScheduleBatch.prepare_for_extend:1598 < Scheduler._get_new_batch_prefill_raw:2532 < Scheduler.get_new_batch_prefill:2324
+           0.1%  ScheduleBatch.filter_batch:2210 < Scheduler.update_running_batch:2565 < Scheduler.get_next_batch_to_run:2277
+           0.1%  CudaLauncher.__call__:712 < JITFunction.run:757 < nterface.__getitem__.<locals>.<lambda>:419
+  2.3%     80ms  decode: draft 발사
+           0.2%  _ss_spec_mrope_positions:127 < ardBatch._compute_spec_mrope_positions:794 < ForwardBatch.init_new:653
+           0.2%  SelfSpecDiffusionWorker._draft_block:703 < SelfSpecDiffusionWorker._launch_ahead:1086 < rker._ahead_callback.<locals>.<lambda>:1068
+           0.2%  SelfSpecDiffusionWorker._draft_block:761 < SelfSpecDiffusionWorker._launch_ahead:1086 < rker._ahead_callback.<locals>.<lambda>:1068
+           0.1%  elfSpecDiffusionWorker._chain_retrieve:557 < SelfSpecDiffusionWorker._draft_block:719 < ffusionWorker.forward_batch_generation:1197
+           0.1%  _GeneratorContextManager.__enter__:135 < ModelRunner.forward:2756 < TpModelWorker.forward_batch_generation:469
+           0.1%  JITFunction.run:713 < nterface.__getitem__.<locals>.<lambda>:419 < NgramVerifyInput.prepare_for_verify:118
+  2.0%     72ms  prefill: 픽셀 H2D(pageable, 동기)
+           1.6%  _ss_stage_to_device:78 < _move_items_to_device:528 < _get_chunked_embedding_by_item:635
+           0.2%  _ss_stage_to_device:84 < _move_items_to_device:528 < _get_chunked_embedding_by_item:635
+           0.1%  _ss_stage_to_device:64 < _move_items_to_device:528 < _get_chunked_embedding_by_item:635
+           0.1%  Stream.synchronize:102 < _ss_stage_to_device:74 < _move_items_to_device:528
+  1.0%     36ms  prefill: 기타(forward_extend)
+           0.1%  FlashInferAttnBackend._ss_role:343 < InferAttnBackend.init_forward_metadata:496 < ModelRunner.forward_extend:2689
+           0.1%  SelfSpecFastPlanner._meta:251 < SelfSpecFastPlanner.plan_eager:404 < InferAttnBackend.init_forward_metadata:497
+           0.1%  LogitsProcessor._get_pruned_states:578 < LogitsProcessor.forward:404 < Module._call_impl:1786
+           0.1%  JITFunction.run:713 < nterface.__getitem__.<locals>.<lambda>:419 < dicesUpdaterPrefill.call_begin_forward:1510
+           0.1%  LogitsProcessor._compute_lm_head:1030 < LogitsProcessor._get_logits:975 < LogitsProcessor.forward:439
+           0.1%  InferAttnBackend.init_forward_metadata:555 < ModelRunner.forward_extend:2689 < ModelRunner._forward_raw:2896
+  0.8%     28ms  run_batch 기타
+           0.2%  ffusionWorker.forward_batch_generation:1164 < Scheduler.run_batch:2738 < Scheduler.event_loop_normal:1328

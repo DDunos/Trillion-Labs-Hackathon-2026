@@ -1,0 +1,61 @@
+[harness] QUICK wall time (median of 1): 3.887 s  runs=['3.887']
+메인 스레드 표본 920, 일하는 표본 885 (250Hz 기준 3.54s)
+ 25.2%    892ms  prefill: 디코더 16층 eager forward (커널 발사)
+           2.6%  HookChain.__call__:417 < CudaLauncher.__call__:712 < JITFunction.run:757
+           1.9%  UnquantizedLinearMethod.apply:157 < ColumnParallelLinear.forward:460 < Module._call_impl:1786
+           1.5%  UnquantizedLinearMethod.apply:157 < RowParallelLinear.forward:1509 < Module._call_impl:1786
+           0.9%  atch_prefill_module.<locals>.paged_run:717 < atchPrefillWithPagedKVCacheWrapper.run:2402 < PrefillWithPagedKVCacheWrapper.forward:2085
+           0.8%  OpOverloadPacket.__call__:1255 < _set_kv_buffer_impl:103 < MHATokenToKVPool.set_kv_buffer:1021
+           0.8%  Tensor.split:1030 < Glm4Attention.forward:197 < Module._call_impl:1786
+ 24.9%    880ms  prefill: 픽셀 H2D(pageable, 동기)
+          24.7%  _move_items_to_device:530 < _get_chunked_embedding_by_item:635 < _get_chunked_prefill_embedding:703
+           0.1%  _move_items_to_device:525 < _get_chunked_embedding_by_item:635 < _get_chunked_prefill_embedding:703
+ 18.4%    652ms  decode: readback 대기(GPU)
+           9.3%  Event.synchronize:231 < SelfSpecFastCommit._commit_ahead:385 < SelfSpecFastCommit.commit:308
+           9.2%  Event.synchronize:231 < SelfSpecFastCommit.commit:327 < SpecDiffusionWorker._fast_commit_round:996
+ 10.7%    380ms  prefill: mask.sum().item() (ViT GPU 대기)
+          10.7%  _adjust_embedding_length:743 < get_embedding_and_mask:828 < embed_mm_inputs:906
+  7.2%    256ms  prefill: ViT 그래프 호출+임베딩 조립(호스트)
+           1.1%  CUDAGraph.replay:141 < GlmVitGraphRunner._replay:682 < GlmVitGraphRunner._run_inner:638
+           0.7%  Glm4vVisionModel.rot_pos_emb:486 < GlmVitGraphRunner._load_static:670 < GlmVitGraphRunner._replay:681
+           0.5%  Glm4vVisionModel.rot_pos_emb:492 < GlmVitGraphRunner._load_static:670 < GlmVitGraphRunner._replay:681
+           0.5%  GlmVitGraphRunner._run_inner:634 < GlmVitGraphRunner.run:603 < GlmOcrVisionModel.forward:232
+           0.5%  onditionalGeneration.get_image_feature:599 < _get_chunked_embedding_by_item:636 < _get_chunked_prefill_embedding:703
+           0.3%  embed_mm_inputs:968 < general_mm_embed_routine:1144 < Glm4vForConditionalGeneration.forward:679
+  4.1%    144ms  decode: verify 발사+commit 호스트
+           0.2%  nd._convert_token_to_id_with_added_voc:683 < nedTokenizerBase.convert_tokens_to_ids:1453 < PreTrainedTokenizerBase.__getattr__:1285
+           0.2%  Req._check_token_based_finish:1108 < Req.check_finished:1183 < commit_fast:132
+           0.1%  BaseBackend.get_arg_specialization:88 < ecialize_impl.<locals>.specialize_impl:377 < dynamic_func:4
+           0.1%  nit_forward_metadata_replay_cuda_graph:779 < CudaGraphRunner.replay_prepare:1267 < CudaGraphRunner.replay:1299
+           0.1%  SelfSpecFastPlanner._meta:251 < SelfSpecFastPlanner.plan_replay:449 < nit_forward_metadata_replay_cuda_graph:779
+           0.1%  SelfSpecFastCommit.commit:342 < SpecDiffusionWorker._fast_commit_round:996 < fSpecDiffusionWorker._fulldraft_verify:931
+  3.2%    112ms  process_batch_result
+           1.6%  ssorMixin.process_batch_result_prefill:147 < Scheduler.process_batch_result:2838 < Scheduler.event_loop_normal:1329
+           0.1%  RadixCache._match_prefix_helper:688 < RadixCache.match_prefix:435 < RadixCache.cache_unfinished_req:542
+           0.1%  RadixCache._insert_helper:749 < RadixCache.insert:460 < RadixCache.cache_finished_req:491
+           0.1%  RadixCache.cache_finished_req:485 < release_kv_cache:479 < essorMixin.process_batch_result_decode:490
+           0.1%  RadixCache.insert:460 < RadixCache.cache_finished_req:491 < release_kv_cache:479
+           0.1%  RadixCache.cache_finished_req:477 < release_kv_cache:479 < essorMixin.process_batch_result_decode:490
+  2.5%     88ms  get_next_batch_to_run(선정+filter+merge)
+           0.3%  RadixCache.match_prefix:437 < Req.init_next_round_input:984 < Scheduler._get_new_batch_prefill_raw:2460
+           0.2%  _Environ.__getitem__:711 < Mapping.get:807 < getenv:812
+           0.2%  ScheduleBatch.prepare_for_extend:1595 < Scheduler._get_new_batch_prefill_raw:2532 < Scheduler.get_new_batch_prefill:2324
+           0.1%  SamplingBatchInfo.filter_batch:286 < ScheduleBatch.filter_batch:2274 < Scheduler.update_running_batch:2565
+           0.1%  Req.init_next_round_input:979 < Scheduler._get_new_batch_prefill_raw:2460 < Scheduler.get_new_batch_prefill:2324
+           0.1%  compute_cache_key:603 < JITFunction.run:725 < nterface.__getitem__.<locals>.<lambda>:419
+  1.8%     64ms  prefill: 기타(forward_extend)
+           0.2%  LogitsProcessor._get_pruned_states:564 < LogitsProcessor.forward:404 < Module._call_impl:1786
+           0.1%  LogitsProcessor._ss_head_ids:533 < LogitsProcessor.forward:434 < Module._call_impl:1786
+           0.1%  __create_fn__.<locals>.__init__:25 < LogitsMetadata.from_forward_batch:261 < LogitsProcessor.forward:380
+           0.1%  LogitsMetadata.from_forward_batch:261 < LogitsProcessor.forward:380 < Module._call_impl:1786
+           0.1%  LogitsProcessor.forward:434 < Module._call_impl:1786 < Module._wrapped_call_impl:1775
+           0.1%  tchPrefillWithPagedKVCacheWrapper.plan:1856 < dicesUpdaterPrefill.call_begin_forward:1622 < esUpdaterPrefill.update_single_wrapper:1368
+  1.2%     44ms  decode: draft 발사
+           0.2%  CudaLauncher.__call__:712 < JITFunction.run:757 < nterface.__getitem__.<locals>.<lambda>:419
+           0.1%  _ss_spec_mrope_delta:114 < _ss_spec_mrope_positions:122 < ardBatch._compute_spec_mrope_positions:794
+           0.1%  SelfSpecDiffusionWorker._draft_block:761 < SelfSpecDiffusionWorker._launch_ahead:1086 < rker._ahead_callback.<locals>.<lambda>:1068
+           0.1%  is_plain:64 < SelfSpecDiffusionWorker._plain:516 < SelfSpecDiffusionWorker._draft_block:757
+           0.1%  NgramVerifyInput.prepare_for_verify:94 < SelfSpecDiffusionWorker._draft_block:733 < SelfSpecDiffusionWorker._launch_ahead:1086
+           0.1%  _wrapfunc:54 < cumsum:2952 < SelfSpecFastPlanner._meta:254
+  0.6%     20ms  run_batch 기타
+           0.1%  CudaLauncher.__call__:712 < JITFunction.run:757 < nterface.__getitem__.<locals>.<lambda>:419

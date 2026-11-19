@@ -20,3 +20,56 @@ A copy of this license is made available in this container at /NGC-DL-CONTAINER-
 [harness] test set locked: the team process cannot read it before handover
 [harness] team-writable folders (emptied before every run): ['/dev/shm', '/run/lock', '/run/nvidia-ctk-hook/70052bc9-95ee-43ec-ae4d-e10c675e5a84', '/tmp', '/var/tmp']; files made read-only: 0
 [harness] run 1: starting team process (untimed load)
+[harness] run 1: test wall time 4.425 s
+[harness] run 2: starting team process (untimed load)
+[harness] run 2: test wall time 4.498 s
+[harness] QUICK wall time (median of 2): 4.461 s  runs=['4.425', '4.498']
+--- team log ---
+[reference] crop ko-table-0443 failed (try 2): HTTP Error 500: Internal Server Error
+[2026-11-19 18:28:50] Error in request: Already borrowed
+Traceback (most recent call last):
+RuntimeError: Already borrowed
+[2026-11-19 18:28:50] INFO:     127.0.0.1:52884 - "POST /v1/chat/completions HTTP/1.1" 500 Internal Server Error
+[reference] crop ko-table-0420 failed (try 1): HTTP Error 500: Internal Server Error
+[2026-11-19 18:28:50] Error in request: Already borrowed
+Traceback (most recent call last):
+RuntimeError: Already borrowed
+Traceback (most recent call last):
+RuntimeError: Already borrowed
+[2026-11-19 18:28:50] INFO:     127.0.0.1:54384 - "POST /v1/chat/completions HTTP/1.1" 500 Internal Server Error
+[reference] crop ko-formula-0384 failed (try 1): HTTP Error 500: Internal Server Error
+[2026-11-19 18:28:50] Error in request: Already borrowed
+Traceback (most recent call last):
+RuntimeError: Already borrowed
+[2026-11-19 18:28:50] INFO:     127.0.0.1:52904 - "POST /v1/chat/completions HTTP/1.1" 500 Internal Server Error
+[reference] crop ko-table-0422 failed (try 1): HTTP Error 500: Internal Server Error
+[2026-11-19 18:28:50] Error in request: Already borrowed
+Traceback (most recent call last):
+RuntimeError: Already borrowed
+Traceback (most recent call last):
+RuntimeError: Already borrowed
+[2026-11-19 18:28:50] INFO:     127.0.0.1:54644 - "POST /v1/chat/completions HTTP/1.1" 500 Internal Server Error
+[reference] crop aihub479-M_HA_m2_821_00022-02 failed (try 1): HTTP Error 500: Internal Server Error
+[ss-mm] n=300 최근 100건 평균: load=3.0ms lock대기=3.3ms proc=7.7ms rope+pack=7.7ms | 구간 1.55s = 65 req/s, 동시 최대 27
+[ss-mm] n=300 최근 100건 평균: load=3.5ms lock대기=5.0ms proc=16.6ms rope+pack=3.2ms | 구간 7.61s = 13 req/s, 동시 최대 19
+[ss-mm] n=400 최근 100건 평균: load=4.5ms lock대기=1.6ms proc=6.5ms rope+pack=2.3ms | 구간 0.74s = 134 req/s, 동시 최대 19
+[reference] [stats] 1-test: n=402 total=4.42s order=long conc=402 servers=2 tokens=50918 tok/s=11511 retried=31 empty=0 maxtok=4096/{'text': 1024, 'formula': 768, 'table': 1536}
+[reference] [stats] 완료 시점: 50%=3.00s 90%=3.89s 95%=3.98s 99%=4.22s 100%=4.41s  (90%~100% 구간이 길면 꼬리가 병목)
+[reference] [stats] text     n=210 지연 평균=2.42s 중앙=2.32s 최대=4.29s | 토큰 합=15444 평균=74 최대=335 | 마지막 완료=4.41s
+[reference] [stats] formula  n=129 지연 평균=3.12s 중앙=3.13s 최대=3.72s | 토큰 합=6037 평균=47 최대=221 | 마지막 완료=4.03s
+[reference] [stats] table    n= 63 지연 평균=3.07s 중앙=3.59s 최대=4.25s | 토큰 합=29437 평균=467 최대=1429 | 마지막 완료=4.29s
+[reference] [stats] server 0: n=201 토큰 합=24991 마지막 완료=4.41s (window=0)
+[reference] [stats] server 1: n=201 토큰 합=25927 마지막 완료=4.28s (window=0)
+[reference] [stats] 늦게 끝난 크롭: ko-text-0064 task=text 시작=0.11s 끝=4.41s 토큰=297
+[reference] [stats] 늦게 끝난 크롭: odb-page-e13fef95-c179-4a0f-94f9-1cc970aab788-box_id_2 task=text 시작=0.27s 끝=4.32s 토큰=335
+[reference] [stats] 늦게 끝난 크롭: shot-table-012 task=table 시작=0.08s 끝=4.29s 토큰=1429
+[reference] [stats] 늦게 끝난 크롭: ko-table-0423 task=table 시작=0.03s 끝=4.28s 토큰=867
+[reference] [stats] 늦게 끝난 크롭: ko-table-0443 task=table 시작=0.04s 끝=4.22s 토큰=635
+[reference] [stats] 늦게 끝난 크롭: ko-table-0433 task=table 시작=0.04s 끝=4.21s 토큰=615
+[reference] [stats] 늦게 끝난 크롭: ko-table-0440 task=table 시작=0.04s 끝=4.20s 토큰=566
+[reference] [stats] 늦게 끝난 크롭: ko-table-0456 task=table 시작=0.06s 끝=4.20s 토큰=519
+[2026-11-19 18:28:54] SIGQUIT received. signum=None, frame=None. It usually means one child failed.
+[2026-11-19 18:28:54] SIGQUIT received. signum=None, frame=None. It usually means one child failed.
+--- 기록 (212초 소요) ---
+| ar1 (quick) | `CPUS=8 SS_SCHED_PROF=1 SS_MM_THREADS=2 SS_MM_LOCK=1 WARMUP=all WARMUP_FLIP=1 SS_GLM_VIT_SDPA=1 TOKENIZER_WORKERS=1 SS_MM_DEVICE=cpu MAXREQ=96 CONCURRENCY=402 SGLANG_MM_SKIP_COMPUTE_HASH=1 SS_MM_MAXPIX_TEXT=80000 SS_MM_MAXPIX_FORMULA=80000 SS_MM_MAXPIX_TABLE=401408 DRAFT=25 SS_HEAD_IDS=1 ORDER=long MAXTOK_TEXT=1024 MAXTOK_FORMULA=768 MAXTOK_TABLE=1536 MPS=1 N_SERVERS=2 MAXREQ=64 python3 serve.py` | 4.461 | 4.42 / 4.50 | - | - | - | - | 18:30 |
+로그: /home/shadeform/runs/q_ar1/output/

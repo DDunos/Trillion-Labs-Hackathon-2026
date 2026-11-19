@@ -1,0 +1,33 @@
+[harness] QUICK wall time (median of 2): 3.924 s  runs=['4.102', '3.747']
+-- run 1 도착 곡선(측정 구간) / 전처리 통계
+[ss-arr] n=50 t=0.86s waiting=2 running=41
+[ss-arr] n=50 t=1.00s waiting=6 running=32
+[ss-mm] n=300 최근 100건 평균: load=0.4ms lock대기=0.0ms proc=14.6ms rope+pack=0.4ms | 구간 9.90s = 10 req/s, 동시 최대 1
+[ss-arr] n=100 t=1.82s waiting=6 running=54
+[ss-arr] n=150 t=2.19s waiting=37 running=61
+[ss-mm] n=300 최근 100건 평균: load=0.8ms lock대기=0.0ms proc=19.9ms rope+pack=0.4ms | 구간 10.71s = 9 req/s, 동시 최대 1
+[ss-arr] n=100 t=2.46s waiting=2 running=34
+[ss-mm] n=400 최근 100건 평균: load=0.2ms lock대기=0.0ms proc=5.4ms rope+pack=0.3ms | 구간 0.81s = 123 req/s, 동시 최대 1
+[ss-arr] n=200 t=2.64s waiting=41 running=45
+[ss-arr] n=150 t=2.95s waiting=11 running=52
+[ss-mm] n=400 최근 100건 평균: load=0.2ms lock대기=0.0ms proc=5.7ms rope+pack=0.3ms | 구간 0.87s = 115 req/s, 동시 최대 1
+[ss-arr] n=200 t=3.34s waiting=27 running=49
+[reference] [stats] 완료 시점: 50%=3.09s 90%=3.68s 95%=3.76s 99%=3.84s 100%=4.08s  (90%~100% 구간이 길면 꼬리가 병목)
+[reference] [stats] server 0: n=201 토큰 합=24992 마지막 완료=3.78s (window=0)
+[reference] [stats] server 1: n=201 토큰 합=25929 마지막 완료=4.08s (window=0)
+-- run 2 도착 곡선(측정 구간) / 전처리 통계
+[ss-arr] n=50 t=0.81s waiting=6 running=28
+[ss-arr] n=50 t=0.83s waiting=8 running=30
+[ss-mm] n=300 최근 100건 평균: load=0.2ms lock대기=0.0ms proc=12.7ms rope+pack=0.3ms | 구간 7.93s = 13 req/s, 동시 최대 1
+[ss-mm] n=300 최근 100건 평균: load=0.2ms lock대기=0.0ms proc=12.9ms rope+pack=0.3ms | 구간 7.91s = 13 req/s, 동시 최대 1
+[ss-arr] n=100 t=1.56s waiting=13 running=56
+[ss-arr] n=100 t=1.55s waiting=16 running=58
+[ss-arr] n=150 t=1.92s waiting=44 running=56
+[ss-arr] n=150 t=1.96s waiting=39 running=59
+[ss-mm] n=400 최근 100건 평균: load=0.1ms lock대기=0.0ms proc=4.5ms rope+pack=0.2ms | 구간 0.66s = 151 req/s, 동시 최대 1
+[ss-arr] n=200 t=2.21s waiting=77 running=55
+[ss-mm] n=400 최근 100건 평균: load=0.2ms lock대기=0.0ms proc=4.9ms rope+pack=0.3ms | 구간 0.72s = 138 req/s, 동시 최대 1
+[ss-arr] n=200 t=2.29s waiting=71 running=58
+[reference] [stats] 완료 시점: 50%=2.61s 90%=3.26s 95%=3.31s 99%=3.54s 100%=3.73s  (90%~100% 구간이 길면 꼬리가 병목)
+[reference] [stats] server 0: n=201 토큰 합=24996 마지막 완료=3.73s (window=0)
+[reference] [stats] server 1: n=201 토큰 합=25926 마지막 완료=3.71s (window=0)

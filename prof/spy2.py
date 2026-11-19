@@ -16,8 +16,8 @@ for line in open(sys.argv[1], errors="replace"):
     elif "forward_extend" in s or "is_extend" in s:
         if "_move_items_to_device" in s: k = "prefill: 픽셀 H2D(pageable, 동기)"
         elif "_adjust_embedding_length" in s: k = "prefill: mask.sum().item() (ViT GPU 대기)"
-        elif "embed_mm_inputs" in s or "general_mm_embed_routine" in s: k = "prefill: ViT 호출+임베딩 조립(호스트)"
-        elif "Glm4Model.forward" in s: k = "prefill: 디코더 16층 eager forward"
+        elif "Glm4Model.forward" in s: k = "prefill: 디코더 16층 eager forward (커널 발사)"
+        elif "embed_mm_inputs" in s or "general_mm_embed_routine" in s: k = "prefill: ViT 그래프 호출+임베딩 조립(호스트)"
         else: k = "prefill: 기타(forward_extend)"
     elif "_draft_block" in s: k = "decode: draft 발사"
     elif "Event.synchronize" in s: k = "decode: readback 대기(GPU)"
