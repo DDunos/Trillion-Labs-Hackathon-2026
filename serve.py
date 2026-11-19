@@ -169,6 +169,9 @@ def run_manifest(folder, limit=None, stats=None, flip=False):
     items = [json.loads(l) for l in open(os.path.join(folder, "manifest.jsonl")) if l.strip()][:limit]
     if ORDER == "task":      # 긴 출력(표)부터 보내 꼬리 시간을 줄인다. sort 는 안정 정렬이라 과제 안 순서는 유지
         items.sort(key=lambda m: TASK_RANK.get(m.get("task"), 3))
+    elif ORDER == "long":    # 출력이 긴 과제부터: 표(평균 450토큰) -> 텍스트(230) -> 수식(70). 마지막에 들어가는 요청이
+        # 짧을수록 대기열이 빈 뒤의 마무리 구간(작은 배치로 도는 라운드 수)이 짧다.
+        items.sort(key=lambda m: {"table": 0, "text": 1, "formula": 2}.get(m.get("task"), 3))
     elif ORDER == "size":
         items.sort(key=lambda m: -os.path.getsize(os.path.join(folder, m["image"])))
     rows = []
