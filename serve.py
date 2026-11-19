@@ -19,7 +19,14 @@ from concurrent.futures import ThreadPoolExecutor
 WORK = os.environ["TRACK2_DIR"]
 DEV = os.environ.get("TRACK2_DEV_DIR", "")
 PORT = 30000
-URL = f"http://127.0.0.1:{PORT}"
+# N_SERVERS>1: 같은 GPU 에 SGLang 서버를 여러 개 띄우고 요청을 나눠 보낸다. 서버 하나의 스케줄러는 파이썬 한 스레드라
+# 호스트 쪽 처리에 묶여 GPU 를 다 쓰지 못한다. 서버를 늘리면 그 호스트 작업이 여러 코어에서 병렬로 돈다.
+#   SRV_MEMFRAC : 서버별 --mem-fraction-static (기본: 1개면 serve.sh 기본값, 여러 개면 0.85)
+#   SRV_TOKENS  : 서버별 KV 풀 크기 --max-total-tokens (여러 개일 때만, 기본 120000). 두 서버가 메모리를 나눠 쓰게 고정한다.
+N_SERVERS = int(os.environ.get("N_SERVERS", "1"))
+PORTS = [PORT + i for i in range(N_SERVERS)]
+URLS = [f"http://127.0.0.1:{p}" for p in PORTS]
+URL = URLS[0]
 CONCURRENCY = int(os.environ.get("CONCURRENCY", "48"))   # self-spec's default --max-running-requests
 MAX_TOKENS = 4096
 # --- instrumented variant (x00): 기본값은 레퍼런스와 동일하게 동작한다 ---
@@ -72,14 +79,14 @@ def build_sglang():
     return os.path.join(out, "python")
 
 
-def start_server():
+def start_server(idx=0, prebuilt=None):
     env = dict(os.environ)
     env.update({
         "VBIN": os.path.join(SGLANG, ".venv-sglang", "bin"),
         "CKPT": own("weights", os.environ.get("GRAVITYOCR_WEIGHTS", "/opt/gravityocr/weights")),
         "MODE": os.environ.get("MODE", "self-spec"),
         "FAST": "1",
-        "PORT": str(PORT),
+        "PORT": str(PORTS[idx]),
         "SKIP_PREFLIGHT": "1",        # serve.sh only accepts Hopper (9.0); the L40S is 8.9
         "HF_HOME": os.path.join(os.environ["HOME"], ".cache", "huggingface"),
     })
@@ -91,27 +98,44 @@ def start_server():
     # Your gravityocr/ (trida-stack's inference/gravityocr/, edited; a full copy or only the files you changed): its
     # serve.sh runs, and with a gravityocr/sglang/ SGLang is rebuilt from it (any file you lack comes from the image)
     # and the server and every process it starts import that build before the image's.
+    if N_SERVERS > 1:
+        env["MEMFRAC"] = os.environ.get("SRV_MEMFRAC", "0.85")
+        env["EXTRA_ARGS"] = (os.environ.get("EXTRA_ARGS", "") + " --max-total-tokens "
+                             + os.environ.get("SRV_TOKENS", "120000")).strip()
+    elif os.environ.get("SRV_MEMFRAC"):
+        env["MEMFRAC"] = os.environ["SRV_MEMFRAC"]
     sglang = "base image"
     if own("gravityocr/sglang", None):
-        sglang = build_sglang()
+        sglang = prebuilt or build_sglang()
         env["PYTHONPATH"] = sglang + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     script = own("gravityocr/serve.sh", os.path.join(TRIDA_GOCR, "serve.sh"))
-    log(f"starting {script} MODE={env['MODE']} FAST=1 CKPT={env['CKPT']} sglang={sglang}")
+    log(f"starting[{idx}] {script} MODE={env['MODE']} FAST=1 PORT={env['PORT']} CKPT={env['CKPT']} sglang={sglang} "
+        f"MEMFRAC={env.get('MEMFRAC', 'default')} EXTRA_ARGS={env.get('EXTRA_ARGS', '')!r}")
     return subprocess.Popen(["bash", script], env=env, start_new_session=True)
 
 
-def wait_ready(server, timeout=840):
+def start_servers():
+    prebuilt = build_sglang() if own("gravityocr/sglang", None) else None     # SGLang 조립은 한 번만
+    return [start_server(i, prebuilt) for i in range(N_SERVERS)]
+
+
+def wait_ready(servers, timeout=840):
     deadline = time.monotonic() + timeout
+    pending = set(range(len(servers)))
     while time.monotonic() < deadline:
-        if server.poll() is not None:
-            sys.exit(f"[reference] server exited with code {server.returncode}")
-        try:
-            with urllib.request.urlopen(f"{URL}/v1/models", timeout=5) as r:
-                if r.status == 200:
-                    return
-        except Exception:
-            pass
-        time.sleep(2)
+        for i in sorted(pending):
+            if servers[i].poll() is not None:
+                sys.exit(f"[reference] server {i} exited with code {servers[i].returncode}")
+            try:
+                with urllib.request.urlopen(f"{URLS[i]}/v1/models", timeout=5) as r:
+                    if r.status == 200:
+                        pending.discard(i)
+                        log(f"server {i} ready")
+            except Exception:
+                pass
+        if not pending:
+            return
+        time.sleep(1)
     sys.exit("[reference] server not ready in time")
 
 
@@ -126,14 +150,14 @@ def _flipped_png(image_path):
     return buf.getvalue()
 
 
-def ocr(image_path, prompt, flip=False):
+def ocr(image_path, prompt, flip=False, url=None):
     raw = _flipped_png(image_path) if flip else open(image_path, "rb").read()
     b64 = base64.b64encode(raw).decode()
     body = {"model": "glm-ocr", "temperature": 0.0, "max_tokens": WARMUP_MAXTOK if flip else MAX_TOKENS,
             "messages": [{"role": "user", "content": [
                 {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
                 {"type": "text", "text": prompt}]}]}
-    req = urllib.request.Request(f"{URL}/v1/chat/completions", data=json.dumps(body).encode(),
+    req = urllib.request.Request(f"{url or URL}/v1/chat/completions", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=600) as r:
         out = json.loads(r.read())
@@ -148,13 +172,16 @@ def run_manifest(folder, limit=None, stats=None, flip=False):
     elif ORDER == "size":
         items.sort(key=lambda m: -os.path.getsize(os.path.join(folder, m["image"])))
     rows = []
+    for k, m in enumerate(items):          # 서버 배정: 보내는 순서대로 번갈아 (과제가 서버마다 고르게 섞인다)
+        m["_srv"] = k % N_SERVERS
 
     def one(m):
         t0 = time.monotonic()
         text, toks, tries = "", 0, 0
         for tries in range(1, RETRIES + 2):
-            try:
-                text, toks = ocr(os.path.join(folder, m["image"]), m["prompt"], flip)
+            try:   # 재시도는 다음 서버로 보낸다
+                text, toks = ocr(os.path.join(folder, m["image"]), m["prompt"], flip,
+                                 URLS[(m["_srv"] + tries - 1) % N_SERVERS])
                 break
             except Exception as e:  # one bad crop must not sink the job
                 log(f"crop {m['id']} failed (try {tries}): {e}")
@@ -178,7 +205,7 @@ def report(name, stats):
     pct = lambda p: ends[min(len(ends) - 1, int(len(ends) * p))]
     toks = sum(r[4] for r in rows)
     log(f"[stats] {name}: n={len(rows)} total={total:.2f}s order={ORDER} conc={CONCURRENCY} "
-        f"tokens={toks} tok/s={toks / total:.0f} retried={sum(1 for r in rows if r[5] > 1)} "
+        f"servers={N_SERVERS} tokens={toks} tok/s={toks / total:.0f} retried={sum(1 for r in rows if r[5] > 1)} "
         f"empty={sum(1 for r in rows if r[6] == 0)}")
     log(f"[stats] 완료 시점: 50%={pct(0.5):.2f}s 90%={pct(0.9):.2f}s 95%={pct(0.95):.2f}s 99%={pct(0.99):.2f}s "
         f"100%={ends[-1]:.2f}s  (90%~100% 구간이 길면 꼬리가 병목)")
@@ -195,10 +222,33 @@ def report(name, stats):
         log(f"[stats] 늦게 끝난 크롭: {r[0]} task={r[1]} 시작={r[2]:.2f}s 끝={r[3]:.2f}s 토큰={r[4]}")
 
 
+def flush_caches():
+    """FLUSH=1: 워밍업이 끝난 뒤 서버의 KV 풀과 접두부 캐시를 비운다(/flush_cache). 측정 구간이 깨끗한(연속된) KV 슬롯과
+    빈 캐시에서 시작한다. 커널, CUDA 그래프, 프로세스 상태는 그대로 데워진 채로 남는다."""
+    for i in range(N_SERVERS):
+        for attempt in range(20):
+            try:
+                req = urllib.request.Request(f"{URLS[i]}/flush_cache", data=b"", method="POST")
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    log(f"flush_cache[{i}] -> {r.status} {r.read()[:60]!r}")
+                break
+            except Exception as e:      # 아직 도는 요청이 있으면 400. 잠깐 기다렸다 다시
+                if attempt == 19:
+                    log(f"flush_cache[{i}] failed: {e!r}")
+                time.sleep(0.25)
+
+
 def main():
-    server = start_server()
+    cpus = int(os.environ.get("CPUS", "0"))      # 로컬 전용: 채점 서버(8 vCPU)를 흉내 낸다. 제출에는 넣지 않는다
+    if cpus:
+        keep = sorted(os.sched_getaffinity(0))[:cpus]
+        os.sched_setaffinity(0, keep)            # 이 뒤에 뜨는 서버 프로세스 전부가 물려받는다
+        log(f"CPUS={cpus}: affinity {keep}")
+    servers = start_servers()
     try:
-        wait_ready(server)
+        t_boot = time.monotonic()
+        wait_ready(servers)
+        log(f"{N_SERVERS} server(s) ready in {time.monotonic() - t_boot:.0f} s")
         if DEV and os.path.exists(os.path.join(DEV, "manifest.jsonl")):
             n_warm = len(open(os.path.join(DEV, "manifest.jsonl")).read().split("\n")) if WARMUP == "all" else int(WARMUP)
             for p in range(WARMUP_PASSES):   # 로드 단계(시계 밖). 준비 제한 300초 안에 끝나야 한다
@@ -206,6 +256,8 @@ def main():
                 run_manifest(DEV, limit=n_warm, stats=st, flip=WARMUP_FLIP)
                 log(f"warm-up(flip={int(WARMUP_FLIP)}) pass {p + 1}/{WARMUP_PASSES} on {len(st['rows'])} dev crops: {time.monotonic() - t:.1f} s")
                 report(f"warmup-{p + 1}", st)
+            if os.environ.get("FLUSH", "0") == "1":
+                flush_caches()
         open(os.path.join(WORK, "READY"), "w").close()
         jobs, seen = os.path.join(WORK, "jobs"), set()
         while not os.path.exists(os.path.join(WORK, "STOP")):
@@ -225,10 +277,11 @@ def main():
                 seen.add(name)
             time.sleep(0.001)
     finally:
-        try:
-            os.killpg(server.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+        for server in servers:
+            try:
+                os.killpg(server.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
 
 
 if __name__ == "__main__":

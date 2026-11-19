@@ -145,6 +145,61 @@ def _pp(msg: str) -> None:
     print(f"[ss-prof] {msg}", flush=True)
 
 
+#   SS_PREFILL_MIN=N     : 대기 중인 새 요청이 N 개 미만이면 prefill 을 미루고 디코드 라운드를 먼저 돈다 (기본 0 = 끔).
+#                          요청이 한두 개씩 도착할 때마다 작은 prefill 배치를 돌리는 대신, 모아서 큰 배치로 한 번에 처리한다.
+#                          prefill 은 CUDA 그래프 없이 도는 eager forward 라서 배치마다 고정 호스트 비용이 든다.
+#   SS_PREFILL_MAXSKIP=K : 연속으로 K 번 미뤘으면 개수와 상관없이 prefill 한다 (기본 4). 꼬리에서 요청이 굶지 않게 한다.
+_SS_PF_MIN = int(os.environ.get("SS_PREFILL_MIN", "0") or 0)
+_SS_PF_MAXSKIP = int(os.environ.get("SS_PREFILL_MAXSKIP", "4") or 4)
+
+
+def _install_prefill_gate():
+    import sys
+
+    mod = sys.modules.get("sglang.srt.managers.scheduler")
+    S = getattr(mod, "Scheduler", None) if mod is not None else None
+    if S is None or getattr(mod, "_ss_gate_installed", False):
+        return
+    orig = getattr(S, "get_new_batch_prefill", None)
+    if orig is None:
+        print("[ss-gate] skip: Scheduler.get_new_batch_prefill not found", flush=True)
+        return
+    mod._ss_gate_installed = True
+    st = {"skips": 0, "n_skip": 0, "n_run": 0, "n_req": 0}
+
+    def gated(self):
+        try:
+            nwait = len(self.waiting_queue)
+            rb = self.running_batch
+            running = 0 if rb is None else len(rb.reqs)
+            chunked = getattr(self, "chunked_req", None) is not None
+        except Exception:
+            return orig(self)
+        # 이번에 실제로 받아들일 수 있는 수 = min(대기 수, 빈 자리). 열린 루프에서는 대기열이 항상 길어서
+        # 배치 크기를 정하는 것은 빈 자리(끝난 요청 수)다. 빈 자리가 MIN 개 쌓일 때까지 디코드만 돈다.
+        try:
+            free = int(self.max_running_requests) - running
+        except Exception:
+            free = nwait
+        admit = min(nwait, free)
+        if nwait > 0 and admit < _SS_PF_MIN and running > 0 and not chunked and st["skips"] < _SS_PF_MAXSKIP:
+            st["skips"] += 1
+            st["n_skip"] += 1
+            return None
+        st["skips"] = 0
+        ret = orig(self)
+        if ret is not None:
+            st["n_run"] += 1
+            st["n_req"] += len(ret.reqs)
+            if st["n_run"] % 20 == 0:
+                print(f"[ss-gate] prefill batches={st['n_run']} avg bs={st['n_req'] / st['n_run']:.1f} "
+                      f"delayed passes={st['n_skip']}", flush=True)
+        return ret
+
+    S.get_new_batch_prefill = gated
+    print(f"[ss-gate] installed: min={_SS_PF_MIN} maxskip={_SS_PF_MAXSKIP}", flush=True)
+
+
 class _SsOneSeqSdpa(torch.nn.Module):
     """VisionAttention.qkv_backend 자리에 들어간다. q/k/v: [tokens, heads, head_dim]."""
 
@@ -395,6 +450,11 @@ class GlmVitGraphRunner:
         of memory, a CUDA or capture error) is not fatal, because the graphs only change speed: everything captured so
         far is released and the eager forward stays. If the device cannot even be synchronised after the failure (the
         CUDA context is unusable, e.g. after a device-side assert), the original error is raised."""
+        if _SS_PF_MIN > 0:
+            try:
+                _install_prefill_gate()
+            except Exception as e:
+                print(f"[ss-gate] install failed: {type(e).__name__}: {e}", flush=True)
         if _SS_PROF:
             try:
                 _install_sched_prof()
