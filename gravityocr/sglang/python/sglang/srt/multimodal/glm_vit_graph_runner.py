@@ -66,6 +66,18 @@ MAXM_VAR = "SS_GLM_VIT_GRAPH_MAXM"
 #                       원본 eager 경로의 시간을 잴 수 있다. 측정용이며 약간의 오버헤드가 있다.
 _SS_SDPA = os.environ.get("SS_GLM_VIT_SDPA", "0") == "1"
 _SS_TIME = os.environ.get("SS_GLM_VIT_TIME", "0") == "1"
+# ---- hackathon (x150): 프리필 배치 안의 이미지들을 ViT 한 번에 묶어 돌린다 ---------------------------------------
+#   배경(x140 측정): ViT 는 요청마다 따로 호출된다. 호출당 약 2.3ms + 패치당 4.6us 라서 402회 호출의 고정비가 약 0.9초.
+#   SS_VIT_BATCH=1        : 한 프리필 배치에서 ViT 가 필요한 이미지를 모아 한 번의 eager 호출로 계산한다(SS_GLM_VIT_SDPA=1 필요).
+#                           토큰별 연산(정규화, MLP, 패치 임베딩, 2x2 병합)은 이어 붙인 채로 그대로 돌고, 어텐션만
+#                           이미지별로 분리한다: 길이가 비슷한 이미지끼리 묶어 패딩 + 키 마스크로 SDPA 한 번.
+#   SS_VIT_BATCH_MIN=3    : 모인 이미지가 이 수보다 적으면 원래 경로(이미지별 그래프 재생)로 둔다.
+#   SS_VIT_BATCH_MAXTOK=12288 : 한 번의 ViT 호출에 넣는 패치 수 상한. 넘으면 여러 번으로 나눈다.
+#   SS_VIT_BATCH_RATIO=1.5: 한 묶음 안에서 (가장 긴 길이 / 가장 짧은 길이) 상한. 크면 묶음 수(커널 수)가 줄고 패딩 낭비가 는다.
+_SS_VB = os.environ.get("SS_VIT_BATCH", "0") == "1"
+_SS_VB_MIN = int(os.environ.get("SS_VIT_BATCH_MIN", "3") or 3)
+_SS_VB_MAXTOK = int(os.environ.get("SS_VIT_BATCH_MAXTOK", "12288") or 12288)
+_SS_VB_RATIO = float(os.environ.get("SS_VIT_BATCH_RATIO", "1.5") or 1.5)
 
 
 #   SS_SCHED_PROF=1|2 : 스케줄러 루프의 단계별 누적 시간을 100 배치마다 출력한다 ("[ss-prof] ...").
@@ -130,6 +142,26 @@ def _install_sched_prof():
         batch = a[1]
         mode = "prefill" if batch.forward_mode.is_extend() else "decode"
         return f"run_batch[{mode}]", len(batch.reqs)
+
+    # 요청 도착 곡선: 스케줄러가 요청을 받은 시각을 묶음(1초 넘게 조용하면 새 묶음)의 첫 요청 기준으로 50건마다 찍는다.
+    # 마지막 요청이 언제 도착하는지 보면 병목이 앞단(HTTP, 전처리)인지 뒷단(스케줄러, GPU)인지 갈린다.
+    arr = {"t0": 0.0, "last": 0.0, "n": 0}
+    orig_hgr = getattr(S, "handle_generate_request", None)
+    if orig_hgr is not None:
+        def hgr(self, *a, **k):
+            now = time.perf_counter()
+            if now - arr["last"] > 1.0:
+                arr["t0"], arr["n"] = now, 0
+            arr["last"] = now
+            arr["n"] += 1
+            if arr["n"] % 50 == 0:
+                try:
+                    extra_s = f" waiting={len(self.waiting_queue)} running={len(self.running_batch.reqs)}"
+                except Exception:
+                    extra_s = ""
+                print(f"[ss-arr] n={arr['n']} t={now - arr['t0']:.2f}s{extra_s}", flush=True)
+            return orig_hgr(self, *a, **k)
+        S.handle_generate_request = hgr
 
     for name in ("recv_requests", "process_input_requests", "get_next_batch_to_run", "process_batch_result"):
         wrap(S, name)
@@ -200,6 +232,78 @@ def _install_prefill_gate():
     print(f"[ss-gate] installed: min={_SS_PF_MIN} maxskip={_SS_PF_MAXSKIP}", flush=True)
 
 
+class _SsBatchPlan:
+    """여러 이미지를 이어 붙여 한 번에 돌릴 때, 어텐션만 이미지별로 분리하기 위한 색인. ViT 호출당 한 번 만들고 24개 블록이 같이 쓴다.
+
+    lens: 이미지별 패치 수(이어 붙인 순서). 길이순으로 정렬해 (최장 / 최단) <= ratio 인 것끼리 묶는다.
+      * 이미지 1장짜리 묶음: 그 구간만 잘라 마스크 없는 SDPA (한 장 경로와 같은 커널).
+      * 여러 장 묶음: [B, L] 로 모으고(패딩 자리는 그 이미지의 첫 토큰을 가리킨다) 키 마스크 [B,1,1,L] 로 패딩 키를 가린다.
+        길이가 모두 같으면 마스크 없이 돈다. 결과는 유효 자리만 원래 위치로 되돌린다.
+    색인은 호스트에서 만들어 한 번에 올린다(블록 안에서는 동기화가 없다)."""
+
+    def __init__(self, lens, device, ratio=1.5):
+        import numpy as np
+
+        lens = [int(n) for n in lens]
+        offs = [0]
+        for n in lens:
+            offs.append(offs[-1] + n)
+        self.total = offs[-1]
+        order = sorted(range(len(lens)), key=lambda i: lens[i])
+        groups, cur = [], [order[0]]
+        for i in order[1:]:
+            if lens[i] <= lens[cur[0]] * ratio:
+                cur.append(i)
+            else:
+                groups.append(cur)
+                cur = [i]
+        groups.append(cur)
+        self.ops = []           # ("one", start, end) | ("grp", B, L, gather[B*L], mask|None, pad_pos|None, flat_pos)
+        self.n_groups = len(groups)
+        self.pad_tokens = 0
+        for g in groups:
+            if len(g) == 1:
+                i = g[0]
+                self.ops.append(("one", offs[i], offs[i + 1]))
+                continue
+            B, L = len(g), max(lens[i] for i in g)
+            gather = np.empty((B, L), dtype=np.int64)
+            valid = np.zeros((B, L), dtype=bool)
+            for r, i in enumerate(g):
+                n = lens[i]
+                gather[r, :n] = np.arange(offs[i], offs[i] + n)
+                gather[r, n:] = offs[i]
+                valid[r, :n] = True
+            same = bool(valid.all())
+            self.pad_tokens += int(B * L - valid.sum())
+            flat_pos = torch.from_numpy(gather[valid]).to(device)                 # 유효 자리의 원래 위치 (행 우선)
+            gather_t = torch.from_numpy(gather.reshape(-1)).to(device)
+            mask = None if same else torch.from_numpy(valid).to(device).view(B, 1, 1, L)
+            pad_pos = None if same else torch.from_numpy(np.flatnonzero(valid.reshape(-1))).to(device)
+            self.ops.append(("grp", B, L, gather_t, mask, pad_pos, flat_pos))
+
+    def attend(self, q, k, v):
+        sdpa = torch.nn.functional.scaled_dot_product_attention
+        out = torch.empty_like(q)
+        H, D = q.shape[1], q.shape[2]
+        for op in self.ops:
+            if op[0] == "one":
+                _, a, e = op
+                o = sdpa(q[a:e].transpose(0, 1).unsqueeze(0), k[a:e].transpose(0, 1).unsqueeze(0),
+                         v[a:e].transpose(0, 1).unsqueeze(0))
+                out[a:e] = o.squeeze(0).transpose(0, 1)
+                continue
+            _, B, L, gather, mask, pad_pos, flat_pos = op
+            qg = q.index_select(0, gather).view(B, L, H, D).transpose(1, 2)
+            kg = k.index_select(0, gather).view(B, L, H, D).transpose(1, 2)
+            vg = v.index_select(0, gather).view(B, L, H, D).transpose(1, 2)
+            o = sdpa(qg, kg, vg, attn_mask=mask).transpose(1, 2).reshape(B * L, H, D)
+            if pad_pos is not None:
+                o = o.index_select(0, pad_pos)
+            out.index_copy_(0, flat_pos, o)
+        return out
+
+
 class _SsOneSeqSdpa(torch.nn.Module):
     """VisionAttention.qkv_backend 자리에 들어간다. q/k/v: [tokens, heads, head_dim]."""
 
@@ -214,8 +318,119 @@ class _SsOneSeqSdpa(torch.nn.Module):
                     q.transpose(0, 1).unsqueeze(0), k.transpose(0, 1).unsqueeze(0), v.transpose(0, 1).unsqueeze(0)
                 )
                 return out.squeeze(0).transpose(0, 1).contiguous()
+            if len(cu_seqlens) > 2 and cu_seqlens[2] is not None and cu_seqlens[2].total == q.shape[0]:
+                return cu_seqlens[2].attend(q, k, v)        # [cu_gpu, max_seqlen, plan]: 여러 이미지 묶음 (SS_VIT_BATCH)
             cu_seqlens = cu_seqlens[0]                      # 여러 시퀀스: 원래 백엔드(텐서 형식)로
         return self.orig.forward(q=q, k=k, v=v, cu_seqlens=cu_seqlens, bsz=bsz, seq_len=seq_len, **kwargs)
+
+
+def _install_vit_batching(runner) -> bool:
+    """mm_utils._get_chunked_prefill_embedding 을 감싼다: 프리필 배치에서 ViT 가 필요한 이미지를 먼저 모아 한 번(또는 패치 상한
+    단위로 몇 번)에 계산해 두고, 원래 함수에는 "이미 계산된 값이 있으면 그걸 돌려주는" 임베딩 함수를 넘긴다. 어떤 이미지를
+    인코딩할지, 캐시, 청크 자르기는 전부 원래 코드가 그대로 한다. 준비 단계에서 무엇이든 어긋나면 원래 경로로 돈다."""
+    import sys
+
+    mm = sys.modules.get("sglang.srt.managers.mm_utils")
+    if mm is None or getattr(mm, "_ss_vb_installed", False):
+        return mm is not None
+    orig = getattr(mm, "_get_chunked_prefill_embedding", None)
+    if orig is None:
+        _p("BATCH OFF: mm_utils._get_chunked_prefill_embedding not found")
+        return False
+    st = {"calls": 0, "imgs": 0, "vit_calls": 0, "skipped": 0, "errs": 0}
+
+    def precompute(data_embedding_func, embedding_items, items_size, prefix_length, extend_length, items_offset_list, device):
+        if getattr(data_embedding_func, "__name__", "") != "get_image_feature":
+            return None
+        cand = []
+        for i in range(min(len(items_size) - 1, len(prefix_length))):
+            if items_size[i] == items_size[i + 1]:
+                continue
+            its = embedding_items[items_size[i]: items_size[i + 1]]
+            offs = items_offset_list[i]
+            if offs is None or all(e < prefix_length[i] for _, e in offs):
+                continue
+            if not all(len(it.offsets) == 1 for it in its):
+                continue
+            ext = extend_length[i] if i < len(extend_length) else 0
+            if ext <= 0:
+                continue
+            cs, ce = prefix_length[i], prefix_length[i] + ext
+            for it, (a, e) in zip(its, offs):
+                if not (e >= cs and a < ce):
+                    continue
+                g = getattr(it, "image_grid_thw", None)
+                f = getattr(it, "feature", None)
+                if g is None or not isinstance(f, torch.Tensor) or f.dim() != 2 or g.shape[0] != 1:
+                    continue
+                if mm.embedding_cache.get_single(it.hash) is not None:
+                    continue
+                t, h, w = (int(x) for x in g[0].tolist())
+                M = t * h * w
+                if M != f.shape[0] or M // 4 != e - a + 1:
+                    continue
+                cand.append((it, M, e - a + 1))
+        if len(cand) < _SS_VB_MIN:
+            st["skipped"] += 1
+            return None
+        chunks, cur, tok = [], [], 0
+        for c in cand:
+            if cur and tok + c[1] > _SS_VB_MAXTOK:
+                chunks.append(cur)
+                cur, tok = [], 0
+            cur.append(c)
+            tok += c[1]
+        chunks.append(cur)
+        pre = {}
+        for ch in chunks:
+            if len(ch) < 2:
+                continue
+            items = [c[0] for c in ch]
+            mm._move_items_to_device(items, device)
+            emb = data_embedding_func(items)
+            emb = emb.reshape(-1, emb.shape[-1])
+            counts = [c[2] for c in ch]
+            if emb.shape[0] != sum(counts):
+                raise RuntimeError(f"batched ViT returned {emb.shape[0]} tokens, expected {sum(counts)}")
+            for it, e in zip(items, torch.split(emb, counts, dim=0)):
+                pre[id(it)] = e
+            st["vit_calls"] += 1
+            st["imgs"] += len(items)
+        return pre or None
+
+    def batched(data_embedding_func, embedding_items, items_size, prefix_length, extend_length, items_offset_list, input_ids):
+        pre = None
+        if runner.batch_ok:
+            try:
+                pre = precompute(data_embedding_func, embedding_items, items_size, prefix_length, extend_length,
+                                 items_offset_list, input_ids.device)
+            except Exception as e:
+                st["errs"] += 1
+                if st["errs"] <= 3:
+                    _p(f"BATCH error ({type(e).__name__}: {str(e)[:300]}); this batch uses the per-image path")
+                if st["errs"] >= 3:
+                    runner.batch_ok = False
+                    _p("BATCH OFF: 3 errors, back to the per-image path for good")
+                pre = None
+        if not pre:
+            return orig(data_embedding_func, embedding_items, items_size, prefix_length, extend_length, items_offset_list, input_ids)
+        st["calls"] += 1
+        if st["calls"] in (1, 10) or st["calls"] % 50 == 0:
+            _p(f"BATCH usage: prefill batches={st['calls']} images={st['imgs']} vit calls={st['vit_calls']} "
+               f"(avg {st['imgs'] / max(st['vit_calls'], 1):.1f} img/call) small batches left alone={st['skipped']}")
+
+        def func(items):
+            got = [pre.get(id(it)) for it in items]
+            if all(g is not None for g in got):
+                return got[0] if len(got) == 1 else torch.cat(got, dim=0)
+            return data_embedding_func(items)
+
+        return orig(func, embedding_items, items_size, prefix_length, extend_length, items_offset_list, input_ids)
+
+    mm._get_chunked_prefill_embedding = batched
+    mm._ss_vb_installed = True
+    _p(f"BATCH installed: min={_SS_VB_MIN} maxtok={_SS_VB_MAXTOK} ratio={_SS_VB_RATIO}")
+    return True
 EAGER_LIST_VAR = "SS_GLM_VIT_EAGER_LIST"
 CHECK_VAR = "SS_GLM_VIT_GRAPH_CHECK"
 
@@ -328,6 +543,9 @@ class GlmVitGraphRunner:
         # every model forward afterwards (see run()).
         self._owner = threading.get_ident()
         self.sdpa = False          # True 가 되면 블록 백엔드가 _SsOneSeqSdpa 로 감싸진 상태
+        self.batch_ok = False      # True: 여러 이미지를 묶은 호출에 _SsBatchPlan 을 쓴다 (SS_VIT_BATCH=1 + 자가 검사 통과)
+        self.n_batch = 0
+        self.n_batch_imgs = 0
         self._t_sum = 0.0
         self._t_n = 0
         self._t_m = 0
@@ -361,7 +579,12 @@ class GlmVitGraphRunner:
         g = grid_thw.cpu() if grid_thw.is_cuda else grid_thw
         cu = torch.repeat_interleave(g[:, 1] * g[:, 2], g[:, 0]).cumsum(dim=0, dtype=torch.int32)
         cu = torch.cat([cu.new_zeros(1), cu])
-        max_seqlen = int((cu[1:] - cu[:-1]).max())
+        lens = (cu[1:] - cu[:-1]).tolist()
+        max_seqlen = int(max(lens))
+        if self.batch_ok and len(lens) > 1:
+            self.n_batch += 1
+            self.n_batch_imgs += len(lens)
+            return self._body(x, [cu.to(vis.device), max_seqlen, _SsBatchPlan(lens, vis.device, _SS_VB_RATIO)], cos, sin)
         return self._body(x, [cu.to(vis.device), max_seqlen], cos, sin)
 
     def _eager_orig(self, x, grid_thw):
@@ -386,7 +609,7 @@ class GlmVitGraphRunner:
         if self._t_n in (1, 10, 50) or self._t_n % 100 == 0:
             _p(f"time: calls={self._t_n} total={self._t_sum:.2f}s avg={self._t_sum / self._t_n * 1e3:.1f}ms "
                f"avgM={self._t_m / self._t_n:.0f} | replay={self.n_replay} eager_list={self.n_eager_list} "
-               f"eager_orig={self.n_eager_orig} sdpa={int(self.sdpa)}")
+               f"eager_orig={self.n_eager_orig} sdpa={int(self.sdpa)} batched={self.n_batch}({self.n_batch_imgs} img)")
         return y
 
     def _run_inner(self, x: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
@@ -481,6 +704,12 @@ class GlmVitGraphRunner:
                f"(mem {(mem1[0] - mem0[0]) / 1e9:+.2f} GB alloc / {(mem1[1] - mem0[1]) / 1e9:+.2f} GB reserved vs before "
                f"the capture); using the original eager forward")
             return False
+        if _SS_VB:
+            try:
+                self._setup_batching()
+            except Exception as e:      # 묶음 처리는 속도만 바꾼다. 실패하면 끄고 계속 간다
+                self.batch_ok = False
+                _p(f"BATCH OFF: setup failed ({type(e).__name__}: {str(e)[:300]})")
         if self.graphs or self.eager_list_ok:
             return True
         if _SS_TIME:
@@ -490,6 +719,64 @@ class GlmVitGraphRunner:
             _p("OFF: no graph passed the self-check and the eager-list fallback is off; using the original eager forward")
             self.release()
         return False
+
+    def _setup_batching(self) -> None:
+        """SS_VIT_BATCH=1: 자가 검사(묶어서 계산한 값 vs 한 장씩 계산한 값) + 간이 시간 비교 뒤에 mm_utils 훅을 건다."""
+        if not (self.sdpa and self.eager_list_ok):
+            _p(f"BATCH OFF: needs SS_GLM_VIT_SDPA=1 and the eager-list path (sdpa={int(self.sdpa)} eager_list={int(self.eager_list_ok)})")
+            return
+        vis = self.vis
+        dev = vis.device
+        d_in = vis.patch_embed.proj.weight.numel() // vis.patch_embed.hidden_size
+        prev_dtype = torch.get_default_dtype()
+        torch.set_default_dtype(torch.float32)
+        try:
+            with torch.no_grad():
+                # 1) 값 비교: 길이가 다른 5장 (1장짜리 묶음, 패딩 묶음, 같은 길이 포함)
+                grids = [(26, 26), (12, 14), (20, 30), (36, 36), (26, 26)]
+                xs = [self._rand(h * w + 7 * j, d_in, dev)[: h * w] for j, (h, w) in enumerate(grids)]
+                g_all = torch.tensor([[1, h, w] for h, w in grids])
+                singles = [self._eager_list(x, torch.tensor([[1, h, w]])) for x, (h, w) in zip(xs, grids)]
+                self.batch_ok = True
+                n0, i0 = self.n_batch, self.n_batch_imgs
+                both = self._eager_list(torch.cat(xs, dim=0), g_all)
+                ref = torch.cat(singles, dim=0)
+                if both.shape != ref.shape:
+                    raise RuntimeError(f"shape {tuple(both.shape)} != {tuple(ref.shape)}")
+                diff = (both.float() - ref.float()).abs()
+                mx, mean, scale = float(diff.max()), float(diff.mean()), float(ref.float().abs().mean())
+                _p(f"BATCH vs single: 5 images max|diff|={mx:.4f} mean|diff|={mean:.5f} (ref mean|x|={scale:.4f})")
+                if not (mean <= 0.02 * scale + 1e-6) or mx != mx:
+                    raise RuntimeError(f"batched output differs from the single-image output (mean|diff| {mean:.5f} vs scale {scale:.4f})")
+                # 2) 시간 비교: 480 패치 안팎 9장. 묶음 1회 vs 한 장씩 9회(그래프 재생)
+                bg = [(20, 24), (22, 22), (18, 26), (16, 30), (24, 24), (14, 28), (20, 20), (26, 26), (12, 20)]
+                bx = [self._rand(h * w, d_in, dev) for h, w in bg]
+                bcat, bgt = torch.cat(bx, dim=0), torch.tensor([[1, h, w] for h, w in bg])
+                for _ in range(2):
+                    self._eager_list(bcat, bgt)
+                torch.cuda.synchronize()
+                t = time.perf_counter()
+                for _ in range(5):
+                    self._eager_list(bcat, bgt)
+                torch.cuda.synchronize()
+                t_b = (time.perf_counter() - t) / 5
+                r0, e0, o0 = self.n_replay, self.n_eager_list, self.n_eager_orig
+                t = time.perf_counter()
+                for _ in range(5):
+                    for x, (h, w) in zip(bx, bg):
+                        self._run_inner(x, torch.tensor([[1, h, w]]))
+                torch.cuda.synchronize()
+                t_s = (time.perf_counter() - t) / 5
+                self.n_replay, self.n_eager_list, self.n_eager_orig = r0, e0, o0
+                self.n_batch, self.n_batch_imgs = n0, i0
+                _p(f"BATCH timing (9 images, {sum(h * w for h, w in bg)} patches): batched {t_b * 1e3:.1f} ms vs one-by-one {t_s * 1e3:.1f} ms")
+        except Exception:
+            self.batch_ok = False
+            raise
+        finally:
+            torch.set_default_dtype(prev_dtype)
+        if not _install_vit_batching(self):
+            self.batch_ok = False
 
     def _check_maxm(self) -> None:
         # The largest graph is captured with the grid (1, 2, MAXM // 2): its rotary positions run to MAXM // 2 - 1, and
