@@ -238,7 +238,59 @@ def flush_caches():
                 time.sleep(0.25)
 
 
+def start_mps():
+    """MPS=1: NVIDIA MPS 데몬을 띄운다. MPS 가 없으면 한 GPU 를 쓰는 여러 프로세스는 번갈아 가며(시분할) 돌지만,
+    MPS 아래에서는 커널이 동시에 실행된다. N_SERVERS>1 과 같이 쓴다. 데몬을 못 띄우면 그대로(시분할) 진행한다."""
+    import shutil
+    exe = shutil.which("nvidia-cuda-mps-control")
+    if exe is None:
+        log("MPS: nvidia-cuda-mps-control not found in this container; continuing without MPS")
+        return None
+    base = os.path.join(os.environ.get("HOME", "/tmp"), "rco-mps")
+    for sub in ("pipe", "log"):
+        os.makedirs(os.path.join(base, sub), exist_ok=True)
+    os.environ["CUDA_MPS_PIPE_DIRECTORY"] = os.path.join(base, "pipe")     # 서버 프로세스들이 물려받아 같은 데몬에 붙는다
+    os.environ["CUDA_MPS_LOG_DIRECTORY"] = os.path.join(base, "log")
+    r = subprocess.run([exe, "-d"], capture_output=True, text=True)
+    if r.returncode != 0:
+        log(f"MPS: daemon failed to start (rc={r.returncode}): {(r.stderr or r.stdout).strip()[:300]}; continuing without MPS")
+        for k in ("CUDA_MPS_PIPE_DIRECTORY", "CUDA_MPS_LOG_DIRECTORY"):
+            os.environ.pop(k, None)
+        return None
+    log(f"MPS: daemon started ({exe}), pipe dir {os.environ['CUDA_MPS_PIPE_DIRECTORY']}")
+    return exe
+
+
+def stop_mps(exe):
+    try:
+        subprocess.run([exe], input="quit\n", capture_output=True, text=True, timeout=5)
+    except Exception as e:
+        log(f"MPS: quit failed: {e!r}")
+
+
+def mps_report():
+    """워밍업 뒤에 한 번: MPS 서버에 실제로 붙었는지 로그로 남긴다."""
+    try:
+        d = os.environ.get("CUDA_MPS_LOG_DIRECTORY", "")
+        for name in ("control.log", "server.log"):
+            path = os.path.join(d, name)
+            if os.path.exists(path):
+                tail = open(path, errors="replace").read().strip().splitlines()[-4:]
+                log(f"MPS {name}: " + " | ".join(t[-160:] for t in tail))
+    except Exception as e:
+        log(f"MPS: log read failed: {e!r}")
+
+
 def main():
+    mps = start_mps() if os.environ.get("MPS", "0") == "1" else None
+    try:
+        _main()
+    finally:
+        if mps:
+            stop_mps(mps)
+
+
+def _main():
     cpus = int(os.environ.get("CPUS", "0"))      # 로컬 전용: 채점 서버(8 vCPU)를 흉내 낸다. 제출에는 넣지 않는다
     if cpus:
         keep = sorted(os.sched_getaffinity(0))[:cpus]
@@ -258,6 +310,8 @@ def main():
                 report(f"warmup-{p + 1}", st)
             if os.environ.get("FLUSH", "0") == "1":
                 flush_caches()
+        if os.environ.get("CUDA_MPS_LOG_DIRECTORY"):
+            mps_report()
         open(os.path.join(WORK, "READY"), "w").close()
         jobs, seen = os.path.join(WORK, "jobs"), set()
         while not os.path.exists(os.path.join(WORK, "STOP")):
