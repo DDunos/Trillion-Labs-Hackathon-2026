@@ -119,6 +119,11 @@ def start_server(idx=0, prebuilt=None):
     # One tokenizer worker (serve.sh's default since trida-stack v0.2.0): with two, the server dropped connections
     # on the L40S under load (68 dev crops lost). Kept explicit so an older serve.sh behaves the same.
     env["TOKENIZER_WORKERS"] = _per_server("TW_LIST", idx) or os.environ.get("TOKENIZER_WORKERS", "1")
+    if PRESCALE > 0:    # 클라이언트가 이미 줄였다: 서버는 다시 줄이지 않는다 (같은 규칙을 두 번 적용하지 않게)
+        for k in ("SS_MM_MAXPIX", "SS_MM_MAXPIX_TEXT", "SS_MM_MAXPIX_FORMULA", "SS_MM_MAXPIX_TABLE"):
+            env[k] = "0"
+        for k in ("SS_MM_SCALE", "SS_MM_SCALE_TEXT", "SS_MM_SCALE_FORMULA", "SS_MM_SCALE_TABLE"):
+            env[k] = "1"
     if _per_server("MAXREQ_LIST", idx) or os.environ.get("MAXREQ"):
         env["MAXREQ"] = _per_server("MAXREQ_LIST", idx) or os.environ["MAXREQ"]
     # Your gravityocr/ (trida-stack's inference/gravityocr/, edited; a full copy or only the files you changed): its
@@ -177,8 +182,81 @@ def _flipped_png(image_path):
     return buf.getvalue()
 
 
+# ---- SS_CLIENT_PRESCALE=N (기본 0 = 끔): 과제별 픽셀 상한을 넘는 크롭을 보내기 전에 N 개 프로세스로 미리 줄인다 -----------
+# 서버의 전처리 워커는 서버당 1개라 큰 PNG 의 디코드와 리사이즈가 한 줄로 처리된다(서버당 초당 약 100건). 같은 일을 여기서
+# 병렬로 해 두면 서버 워커는 이미 줄어든 작은 PNG 만 디코드한다. 줄이는 코드는 서버 쪽 processors/glm4v.py 의
+# _ss_task / _ss_downscale 과 한 글자도 다르지 않아야 한다(같은 Pillow, 같은 반올림, 같은 BICUBIC, RGB 변환 뒤 리사이즈).
+# 결과는 무손실 PNG 로 보내므로 서버가 얻는 픽셀 배열이 서버가 직접 줄였을 때와 같다. 켜면 서버 쪽 상한은 끈다
+# (start_server: 두 번 줄이면 28 배수 반올림 때문에 크기가 달라질 수 있다). 모든 크롭에 같은 규칙을 적용한다
+# (상한 이하인 크롭은 서버에서도 그대로 통과하므로 원본 바이트를 그대로 보낸다). 실행 사이에 저장하는 것은 없다.
+PRESCALE = int(os.environ.get("SS_CLIENT_PRESCALE", "0") or 0)
+_PS_POOL = None
+
+
+def _ps_f(name, default):
+    v = os.environ.get(name, "")
+    return float(v) if v else default
+
+
+_PS_SCALE = _ps_f("SS_MM_SCALE", 1.0)
+_PS_SCALE_BY_TASK = {"text": _ps_f("SS_MM_SCALE_TEXT", _PS_SCALE), "table": _ps_f("SS_MM_SCALE_TABLE", _PS_SCALE),
+                     "formula": _ps_f("SS_MM_SCALE_FORMULA", _PS_SCALE)}
+_PS_SCALE_MINPIX = int(os.environ.get("SS_MM_SCALE_MINPIX", "0") or 0)
+_PS_MAXPIX = int(os.environ.get("SS_MM_MAXPIX", "0") or 0)
+_PS_MAXPIX_BY_TASK = {t: int(os.environ.get(f"SS_MM_MAXPIX_{t.upper()}", "") or _PS_MAXPIX) for t in ("text", "table", "formula")}
+
+
+def _ps_task(input_text):      # == processors/glm4v.py _ss_task
+    if isinstance(input_text, str):
+        if "Table Recognition" in input_text:
+            return "table"
+        if "Formula Recognition" in input_text:
+            return "formula"
+    return "text"
+
+
+def _ps_target(w, h, scale, maxpix):
+    """processors/glm4v.py _ss_downscale 의 크기 계산과 같다. 줄일 필요가 없으면 None."""
+    s = scale if (scale < 1.0 and w * h > _PS_SCALE_MINPIX) else 1.0
+    if maxpix > 0 and w * h * s * s > maxpix:
+        s = (maxpix / float(w * h)) ** 0.5
+    if s >= 1.0:
+        return None
+    nw = max(28, int(round(w * s / 28.0)) * 28)
+    nh = max(28, int(round(h * s / 28.0)) * 28)
+    if nw >= w and nh >= h:
+        return None
+    return nw, nh
+
+
+def _ps_work(args):
+    """풀 프로세스에서 실행: 요청에 실을 이미지 바이트를 만든다."""
+    import io
+    from PIL import Image
+    image_path, prompt, flip = args
+    im = Image.open(image_path)           # 헤더만 읽는다(크기). 픽셀 디코드는 실제로 줄일 때만
+    tk = _ps_task(prompt)
+    w, h = im.size
+    tgt = _ps_target(w, h, _PS_SCALE_BY_TASK[tk], _PS_MAXPIX_BY_TASK[tk])
+    if tgt is None and not flip:
+        im.close()
+        return open(image_path, "rb").read()
+    if flip:                               # 워밍업 전용 (_flipped_png 과 같은 그림)
+        im = im.transpose(Image.ROTATE_180)
+    if tgt is not None:
+        if im.mode != "RGB":               # 서버는 RGB 로 바꾼 뒤에 줄인다 (base_processor._load_single_item)
+            im = im.convert("RGB")
+        im = im.resize(tgt, Image.BICUBIC)
+    buf = io.BytesIO()
+    im.save(buf, format="PNG", compress_level=1)
+    return buf.getvalue()
+
+
 def ocr(image_path, prompt, flip=False, url=None, max_tokens=None):
-    raw = _flipped_png(image_path) if flip else open(image_path, "rb").read()
+    if _PS_POOL is not None:
+        raw = _PS_POOL.apply(_ps_work, ((image_path, prompt, flip),))
+    else:
+        raw = _flipped_png(image_path) if flip else open(image_path, "rb").read()
     b64 = base64.b64encode(raw).decode()
     mt = max_tokens or MAX_TOKENS
     body = {"model": "glm-ocr", "temperature": 0.0, "max_tokens": min(WARMUP_MAXTOK, mt) if flip else mt,
@@ -363,6 +441,12 @@ def _main():
         keep = sorted(os.sched_getaffinity(0))[:cpus]
         os.sched_setaffinity(0, keep)            # 이 뒤에 뜨는 서버 프로세스 전부가 물려받는다
         log(f"CPUS={cpus}: affinity {keep}")
+    if PRESCALE > 0:
+        global _PS_POOL
+        import multiprocessing
+        _PS_POOL = multiprocessing.get_context("fork").Pool(PRESCALE)   # 서버를 띄우기 전, 작은 프로세스일 때 만든다
+        log(f"SS_CLIENT_PRESCALE={PRESCALE}: client-side downscale pool started; caps {_PS_MAXPIX_BY_TASK} scale {_PS_SCALE_BY_TASK}; "
+            f"server-side caps are turned off")
     servers = start_servers()
     try:
         t_boot = time.monotonic()
