@@ -38,6 +38,11 @@ WARMUP_PASSES = int(os.environ.get("WARMUP_PASSES", "1"))
 WARMUP_FLIP = os.environ.get("WARMUP_FLIP", "0") == "1"   # 워밍업 이미지를 180도 돌려 보낸다 (캐시 편향 제거)
 # 돌린 이미지는 글자로 읽히지 않아 모델이 max_tokens 까지 같은 말을 반복하는 일이 있다. 워밍업에서만 상한을 낮춘다.
 WARMUP_MAXTOK = int(os.environ.get("WARMUP_MAXTOK", "1536"))
+# SRV_WINDOW>0 (N_SERVERS>1 일 때만): 서버마다 동시에 보내 둔 요청 수를 이 값으로 제한하고, 나머지는 공용 대기열에서
+# 자리가 난 서버가 가져간다. 번갈아 배정(기본)은 서버별 일감이 조금씩 달라 한쪽이 먼저 끝나고 논다. 이 방식은
+# 빨리 비는 서버가 더 많이 가져가서 두 서버가 거의 같은 시점에 끝난다. 값은 MAXREQ 보다 넉넉히 크게 잡는다
+# (서버가 전처리해 둔 대기 요청이 항상 남아 있도록).
+SRV_WINDOW = int(os.environ.get("SRV_WINDOW", "0"))
 
 
 def log(msg):
@@ -189,11 +194,34 @@ def run_manifest(folder, limit=None, stats=None, flip=False):
             except Exception as e:  # one bad crop must not sink the job
                 log(f"crop {m['id']} failed (try {tries}): {e}")
         t1 = time.monotonic()
-        rows.append((m["id"], m.get("task", "?"), t0 - t_start, t1 - t_start, toks, tries, len(text)))
+        rows.append((m["id"], m.get("task", "?"), t0 - t_start, t1 - t_start, toks, tries, len(text), m["_srv"]))
         return m["id"], text
 
-    with ThreadPoolExecutor(CONCURRENCY) as pool:
-        results = list(pool.map(one, items))
+    if SRV_WINDOW > 0 and N_SERVERS > 1:
+        import queue
+        import threading
+        todo = queue.SimpleQueue()
+        for k, m in enumerate(items):
+            todo.put((k, m))
+        results = [None] * len(items)
+
+        def worker(srv):
+            while True:
+                try:
+                    k, m = todo.get_nowait()
+                except queue.Empty:
+                    return
+                m["_srv"] = srv
+                results[k] = one(m)
+
+        threads = [threading.Thread(target=worker, args=(i % N_SERVERS,), daemon=True) for i in range(SRV_WINDOW * N_SERVERS)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    else:
+        with ThreadPoolExecutor(CONCURRENCY) as pool:
+            results = list(pool.map(one, items))
     if stats is not None:
         stats["rows"], stats["total"] = rows, time.monotonic() - t_start
     return results
@@ -221,6 +249,12 @@ def report(name, stats):
         log(f"[stats] {task:8s} n={len(tr):3d} 지연 평균={sum(lat) / len(lat):.2f}s 중앙={lat[len(lat) // 2]:.2f}s "
             f"최대={lat[-1]:.2f}s | 토큰 합={sum(tk)} 평균={sum(tk) / len(tk):.0f} 최대={max(tk)} "
             f"| 마지막 완료={max(r[3] for r in tr):.2f}s")
+    if N_SERVERS > 1:
+        for i in range(N_SERVERS):
+            sr = [r for r in rows if r[7] == i]
+            if sr:
+                log(f"[stats] server {i}: n={len(sr)} 토큰 합={sum(r[4] for r in sr)} 마지막 완료={max(r[3] for r in sr):.2f}s "
+                    f"(window={SRV_WINDOW})")
     for r in sorted(rows, key=lambda r: -r[3])[:8]:
         log(f"[stats] 늦게 끝난 크롭: {r[0]} task={r[1]} 시작={r[2]:.2f}s 끝={r[3]:.2f}s 토큰={r[4]}")
 
