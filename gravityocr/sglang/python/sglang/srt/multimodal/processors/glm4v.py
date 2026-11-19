@@ -36,6 +36,57 @@ _SS_MM_STATS_EVERY = int(os.environ.get("SS_MM_STATS_EVERY", "100") or 100)
 #                           원본은 토크나이저 워커 프로세스가 GPU 에서 리사이즈한 뒤 CPU 로 내려서 스케줄러로 보낸다.
 #                           그 GPU 는 스케줄러(모델) 프로세스와 같은 장치라 두 프로세스가 번갈아 쓴다.
 _SS_MM_DEVICE = os.environ.get("SS_MM_DEVICE", "")
+#   SS_MM_SCALE=0.8        : 입력 크롭을 가로세로 0.8 배로 줄인 뒤 처리한다 (기본 1.0 = 끔). 패치 수가 scale^2 로 줄어
+#                            ViT, prefill, 전처리가 모두 가벼워진다. 모델 입력이 바뀌므로 품질을 반드시 확인할 것.
+#   SS_MM_SCALE_TEXT / _TABLE / _FORMULA : 과제별 배율 (요청의 과제 프롬프트로 구분). 없으면 SS_MM_SCALE 을 쓴다.
+#   SS_MM_SCALE_MINPIX=N   : 픽셀 수가 N 이하인 작은 크롭은 줄이지 않는다 (기본 0 = 전부 줄임).
+#   SS_MM_MAXPIX=N         : 배율 적용 후에도 픽셀 수가 N 을 넘으면 N 에 맞춰 더 줄인다 (기본 0 = 끔).
+#                            401408 = 패치 2048 개 = ViT 그래프가 덮는 최대 크기.
+def _ss_f(name, default):
+    v = os.environ.get(name, "")
+    return float(v) if v else default
+
+
+_SS_MM_SCALE = _ss_f("SS_MM_SCALE", 1.0)
+_SS_MM_SCALE_BY_TASK = {
+    "text": _ss_f("SS_MM_SCALE_TEXT", _SS_MM_SCALE),
+    "table": _ss_f("SS_MM_SCALE_TABLE", _SS_MM_SCALE),
+    "formula": _ss_f("SS_MM_SCALE_FORMULA", _SS_MM_SCALE),
+}
+_SS_MM_SCALE_MINPIX = int(os.environ.get("SS_MM_SCALE_MINPIX", "0") or 0)
+_SS_MM_MAXPIX = int(os.environ.get("SS_MM_MAXPIX", "0") or 0)
+_SS_MM_RESIZE_ON = _SS_MM_MAXPIX > 0 or any(v < 1.0 for v in _SS_MM_SCALE_BY_TASK.values())
+
+
+def _ss_task(input_text):
+    if isinstance(input_text, str):
+        if "Table Recognition" in input_text:
+            return "table"
+        if "Formula Recognition" in input_text:
+            return "formula"
+    return "text"
+
+
+def _ss_downscale(im, scale):
+    """PIL 이미지만 줄인다. 결과 크기는 28 의 배수로 맞춰 HF 프로세서의 재샘플링이 한 번 더 일어나지 않게 한다."""
+    try:
+        w, h = im.size
+    except Exception:          # 텐서나 dict (전처리된 입력) 는 그대로
+        return im
+    if not hasattr(im, "resize"):
+        return im
+    s = scale if (scale < 1.0 and w * h > _SS_MM_SCALE_MINPIX) else 1.0
+    if _SS_MM_MAXPIX > 0 and w * h * s * s > _SS_MM_MAXPIX:
+        s = (_SS_MM_MAXPIX / float(w * h)) ** 0.5
+    if s >= 1.0:
+        return im
+    from PIL import Image
+
+    nw = max(28, int(round(w * s / 28.0)) * 28)
+    nh = max(28, int(round(h * s / 28.0)) * 28)
+    if nw >= w and nh >= h:
+        return im
+    return im.resize((nw, nh), Image.BICUBIC)
 
 
 class Glm4vImageProcessor(SGLangBaseProcessor):
@@ -69,7 +120,7 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         self._ss_proc_lock = threading.Lock()
         self._ss_stat_lock = threading.Lock()
         self._ss_stat = {"n": 0, "load": 0.0, "wait": 0.0, "proc": 0.0, "rope": 0.0, "t_first": None, "inflight": 0, "max_inflight": 0}
-        print(f"[ss-mm] threads={_SS_MM_THREADS} lock={int(_SS_MM_LOCK)} device={_SS_MM_DEVICE or 'orig(cuda)'} io_workers={os.environ.get('SGLANG_IO_WORKERS', 4)} pid={os.getpid()}", flush=True)
+        print(f"[ss-mm] threads={_SS_MM_THREADS} lock={int(_SS_MM_LOCK)} device={_SS_MM_DEVICE or 'orig(cuda)'} scale={_SS_MM_SCALE_BY_TASK} minpix={_SS_MM_SCALE_MINPIX} maxpix={_SS_MM_MAXPIX} io_workers={os.environ.get('SGLANG_IO_WORKERS', 4)} pid={os.getpid()}", flush=True)
 
         # GLM-V specific tokens
         self.IMAGE_TOKEN = "<|image|>"
@@ -153,6 +204,9 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
 
         if base_output.videos:
             base_output.videos = request_obj.video_data
+        if _SS_MM_RESIZE_ON and base_output.images:
+            _sc = _SS_MM_SCALE_BY_TASK[_ss_task(input_text)]
+            base_output.images = [_ss_downscale(im, _sc) for im in base_output.images]
         t1 = time.perf_counter()
         if _SS_MM_LOCK and self._ss_pool is not None:
             self._ss_proc_lock.acquire()

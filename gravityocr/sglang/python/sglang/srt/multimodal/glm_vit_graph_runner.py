@@ -68,6 +68,83 @@ _SS_SDPA = os.environ.get("SS_GLM_VIT_SDPA", "0") == "1"
 _SS_TIME = os.environ.get("SS_GLM_VIT_TIME", "0") == "1"
 
 
+#   SS_SCHED_PROF=1|2 : 스케줄러 루프의 단계별 누적 시간을 100 배치마다 출력한다 ("[ss-prof] ...").
+#                       2 는 run_batch 끝에서 cuda.synchronize 를 해서 GPU 시간을 run_batch 에 귀속시킨다(측정용, 약간 느려짐).
+_SS_PROF = int(os.environ.get("SS_SCHED_PROF", "0") or 0)
+
+
+def _install_sched_prof():
+    """스케줄러 프로세스에서 한 번 호출. Scheduler 의 루프 메서드를 감싸 누적 시간을 잰다."""
+    import collections
+    import sys
+
+    mod = sys.modules.get("sglang.srt.managers.scheduler")
+    S = getattr(mod, "Scheduler", None) if mod is not None else None
+    if S is None or getattr(mod, "_ss_prof_installed", False):
+        return
+    mod._ss_prof_installed = True
+    acc, cnt, extra = collections.defaultdict(float), collections.defaultdict(int), collections.defaultdict(int)
+    st = {"n": 0, "t": time.perf_counter()}
+
+    def report():
+        now = time.perf_counter()
+        parts = []
+        for k in sorted(acc, key=lambda k: -acc[k]):
+            more = f", bs {extra[k] / cnt[k]:.1f}" if extra.get(k) else ""
+            parts.append(f"{k}={acc[k]:.2f}s({cnt[k]}x, {acc[k] / max(cnt[k], 1) * 1e3:.1f}ms{more})")
+        _pp(f"batches={st['n']} interval={now - st['t']:.2f}s | " + " ".join(parts))
+        acc.clear(); cnt.clear(); extra.clear()
+        st["t"] = now
+
+    def wrap(owner, name, key_fn=None, is_static=False):
+        orig = getattr(owner, name, None)
+        if orig is None:
+            _pp(f"skip {name}: not found")
+            return
+
+        def w(*a, **k):
+            t = time.perf_counter()
+            try:
+                out = orig(*a, **k)
+                if _SS_PROF >= 2 and name == "run_batch":
+                    torch.cuda.synchronize()
+                return out
+            finally:
+                key = name
+                if key_fn is not None:
+                    try:
+                        key, n_extra = key_fn(a)
+                        extra[key] += n_extra
+                    except Exception:
+                        key = name
+                acc[key] += time.perf_counter() - t
+                cnt[key] += 1
+                if name == "process_batch_result":
+                    st["n"] += 1
+                    if st["n"] % 100 == 0:
+                        report()
+
+        setattr(owner, name, staticmethod(w) if is_static else w)
+
+    def run_key(a):
+        batch = a[1]
+        mode = "prefill" if batch.forward_mode.is_extend() else "decode"
+        return f"run_batch[{mode}]", len(batch.reqs)
+
+    for name in ("recv_requests", "process_input_requests", "get_next_batch_to_run", "process_batch_result"):
+        wrap(S, name)
+    wrap(S, "run_batch", key_fn=run_key)
+    sb = sys.modules.get("sglang.srt.managers.schedule_batch")
+    mi = getattr(sb, "MultimodalInputs", None) if sb is not None else None
+    if mi is not None:
+        wrap(mi, "from_processor_output", key_fn=lambda a: ("  (mm hash: from_processor_output)", 0), is_static=True)
+    _pp(f"installed (level {_SS_PROF}); a line every 100 batches")
+
+
+def _pp(msg: str) -> None:
+    print(f"[ss-prof] {msg}", flush=True)
+
+
 class _SsOneSeqSdpa(torch.nn.Module):
     """VisionAttention.qkv_backend 자리에 들어간다. q/k/v: [tokens, heads, head_dim]."""
 
@@ -318,6 +395,11 @@ class GlmVitGraphRunner:
         of memory, a CUDA or capture error) is not fatal, because the graphs only change speed: everything captured so
         far is released and the eager forward stays. If the device cannot even be synchronised after the failure (the
         CUDA context is unusable, e.g. after a device-side assert), the original error is raised."""
+        if _SS_PROF:
+            try:
+                _install_sched_prof()
+            except Exception as e:   # 계측 실패가 서버를 죽이면 안 된다
+                _pp(f"install failed: {type(e).__name__}: {e}")
         self._check_maxm()
         mem0 = _mem()
         failed = None
