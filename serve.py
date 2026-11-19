@@ -47,13 +47,14 @@ WARMUP_MAXTOK = int(os.environ.get("WARMUP_MAXTOK", "1536"))
 # 빨리 비는 서버가 더 많이 가져가서 두 서버가 거의 같은 시점에 끝난다. 값은 MAXREQ 보다 넉넉히 크게 잡는다
 # (서버가 전처리해 둔 대기 요청이 항상 남아 있도록).
 SRV_WINDOW = int(os.environ.get("SRV_WINDOW", "0"))
-# LANES: 과제별 전용 서버. "table;text,formula" 이면 표는 서버 0, 텍스트와 수식은 서버 1 로 보낸다 (세미콜론으로 서버 구분).
+# LANES: 과제별 전용 서버. "table/text,formula" 이면 표는 서버 0, 텍스트와 수식은 서버 1 로 보낸다 (슬래시로 서버 구분.
+#   세미콜론은 team.yaml 의 serve 명령을 셸이 실행할 때 명령 구분자로 읽혀서 쓸 수 없다).
 #   배경: 한 요청의 지연은 (라운드 수) x (라운드 한 번의 시간)이고, 라운드 시간은 같이 도는 요청 수에 비례한다. 출력이 수천
 #   토큰인 표가 짧은 요청 수십 개와 한 배치에 묶여 있으면 그 표가 전체 시간을 정한다. 표만 모으면 다른 표가 끝날수록 배치가
 #   작아져서 긴 표의 라운드가 빨라진다. 적히지 않은 과제는 번갈아 배정한다.
 #   MAXREQ_LIST="32,96", TW_LIST="1,2": 서버별 실행 한도와 전처리 워커 수 (없으면 MAXREQ, TOKENIZER_WORKERS).
 LANES = {}
-for _i, _grp in enumerate(g for g in os.environ.get("LANES", "").split(";") if g.strip()):
+for _i, _grp in enumerate(g for g in os.environ.get("LANES", "").replace(";", "/").split("/") if g.strip()):
     for _t in _grp.split(","):
         LANES[_t.strip()] = _i % N_SERVERS
 
