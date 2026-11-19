@@ -704,6 +704,11 @@ class GlmVitGraphRunner:
                f"(mem {(mem1[0] - mem0[0]) / 1e9:+.2f} GB alloc / {(mem1[1] - mem0[1]) / 1e9:+.2f} GB reserved vs before "
                f"the capture); using the original eager forward")
             return False
+        if os.environ.get("SS_HEAD_BENCH", "0") == "1":
+            try:
+                self._head_bench()
+            except Exception as e:
+                _p(f"HEAD bench failed ({type(e).__name__}: {str(e)[:200]})")
         if _SS_VB:
             try:
                 self._setup_batching()
@@ -719,6 +724,45 @@ class GlmVitGraphRunner:
             _p("OFF: no graph passed the self-check and the eager-list fallback is off; using the original eager forward")
             self.release()
         return False
+
+    def _head_bench(self) -> None:
+        """SS_HEAD_BENCH=1 (측정 전용): 디코드 forward 한 번에서 출력층(lm_head 행렬곱 + argmax)이 차지하는 시간을 잰다.
+        같은 크기의 임의 가중치로 재므로 모델에는 손대지 않는다. 행 수 = 배치 x 33 (드래프트나 검증 forward 하나)."""
+        import json
+
+        from sglang.srt.server_args import get_global_server_args
+
+        cfg = json.load(open(os.path.join(get_global_server_args().model_path, "config.json")))
+        tc = cfg.get("text_config", cfg)
+        V, H, Lyr = int(tc["vocab_size"]), int(tc["hidden_size"]), int(tc.get("num_hidden_layers", 0))
+        dev, dt = self.vis.device, self.vis.dtype
+        _p(f"HEAD config: vocab={V} hidden={H} layers={Lyr} tie={tc.get('tie_word_embeddings', cfg.get('tie_word_embeddings'))} dtype={dt}")
+        with torch.no_grad():
+            for bs in (8, 32, 64):
+                rows = bs * 33
+                h = torch.randn(rows, H, device=dev, dtype=dt)
+                line = []
+                for frac in (1.0, 0.33):
+                    v = int(V * frac)
+                    w = torch.randn(v, H, device=dev, dtype=dt)
+                    # now  : 지금 경로 (행렬곱 -> float32 로 복사 -> argmax). logits_processor._copy_logits_to_buffer 가 float 로 바꾼다
+                    # nofp : float32 복사 없이 bf16 그대로 argmax (값이 같으므로 결과도 같다)
+                    # mm   : 행렬곱만
+                    fns = {"now": lambda: torch.matmul(h, w.T).float().argmax(-1),
+                           "nofp": lambda: torch.matmul(h, w.T).argmax(-1),
+                           "mm": lambda: torch.matmul(h, w.T)}
+                    for name, fn in fns.items():
+                        for _ in range(3):
+                            fn()
+                        torch.cuda.synchronize()
+                        t = time.perf_counter()
+                        for _ in range(20):
+                            fn()
+                        torch.cuda.synchronize()
+                        line.append(f"{name}@{v}: {(time.perf_counter() - t) / 20 * 1e3:.2f} ms")
+                    del w
+                _p(f"HEAD bench bs={bs} ({rows} rows): " + " | ".join(line))
+        torch.cuda.empty_cache()
 
     def _setup_batching(self) -> None:
         """SS_VIT_BATCH=1: 자가 검사(묶어서 계산한 값 vs 한 장씩 계산한 값) + 간이 시간 비교 뒤에 mm_utils 훅을 건다."""
