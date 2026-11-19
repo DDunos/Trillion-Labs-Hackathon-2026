@@ -66,6 +66,7 @@ from sglang.srt.speculative.spec_utils import generate_token_bitmask, traverse_t
 
 logger = logging.getLogger(__name__)
 _DBG = os.environ.get("SELFSPEC_DEBUG", "0") == "1"
+_ROUNDLOG = os.environ.get("SS_ROUNDLOG", "0") == "1"   # measurement only
 
 
 class _SelfSpecVerifyMixin:
@@ -1004,6 +1005,11 @@ class SelfSpecDiffusionWorker:
             print(f"[selfspec-fulldraft] committed/round={[c + 1 for c in js]} "
                   f"tok/fwd_cum={self._tt / max(1, self._tf):.2f}", flush=True)
         self._round_hist_update([c + 1 for c in js])
+        if _ROUNDLOG:   # SS_ROUNDLOG=1 (measurement only): one line per round: wall time, batch size, committed and prompt signature per request
+            import time as _time
+            print(f"[rl] {_time.time():.4f} {len(js)} {','.join(str(c + 1) for c in js)} "
+                  f"{','.join(str(sum(r.origin_input_ids[-6:]) % 1000) for r in batch.reqs)} "
+                  f"{','.join(str(len(r.output_ids)) for r in batch.reqs)}", flush=True)
         batch.forward_mode = ForwardMode.DECODE
         return GenerationBatchResult(
             logits_output=logits_output,
@@ -1149,6 +1155,9 @@ class SelfSpecDiffusionWorker:
                 self.ss_release_stash("extend forward")
             mwb = batch.get_model_worker_batch()
             r = self.target_worker.forward_batch_generation(mwb)
+            if _ROUNDLOG:
+                import time as _time
+                print(f"[rl-p] {_time.time():.4f} {len(batch.reqs)} {int(batch.seq_lens_sum)}", flush=True)
             # the first generated token per req is the seed for that req's first decode block[0].
             nti = r.next_token_ids.view(-1)
             # write straight into the device-resident pool (no int() x bs D2H); only a readiness flag stays on the host.
