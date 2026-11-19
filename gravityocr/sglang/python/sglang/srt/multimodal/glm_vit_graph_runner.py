@@ -83,6 +83,7 @@ _SS_VB_RATIO = float(os.environ.get("SS_VIT_BATCH_RATIO", "1.5") or 1.5)
 #   SS_SCHED_PROF=1|2 : 스케줄러 루프의 단계별 누적 시간을 100 배치마다 출력한다 ("[ss-prof] ...").
 #                       2 는 run_batch 끝에서 cuda.synchronize 를 해서 GPU 시간을 run_batch 에 귀속시킨다(측정용, 약간 느려짐).
 _SS_PROF = int(os.environ.get("SS_SCHED_PROF", "0") or 0)
+_SS_PF_ASYNC = os.environ.get("SS_PF_ASYNC", "0") == "1"   # see managers/mm_utils.py
 
 
 def _install_sched_prof():
@@ -538,6 +539,7 @@ class GlmVitGraphRunner:
         self.n_other_thread = 0
         self.dropped: List[int] = []
         self.X = self.C = self.S = None
+        self._ss_rot_cache = {}
         self.pool = None
         # The thread that builds the runner (load_weights) is the one that captures and, in SGLang, the one that runs
         # every model forward afterwards (see run()).
@@ -649,6 +651,22 @@ class GlmVitGraphRunner:
         return self._eager_orig(x, grid_thw)
 
     def _load_static(self, M, x, grid_thw):
+        if _SS_PF_ASYNC:
+            # [team RCO] SS_PF_ASYNC=1: the rotary cos / sin rows of an (h, w) grid are built once (stock rot_pos_emb: index
+            # tensors on the CPU, a pageable host->device copy = a stream sync, two gathers) and kept on the device in the
+            # layout of the static buffers; later calls are two device copies. Same values.
+            key = (int(grid_thw[0, 1]), int(grid_thw[0, 2]))
+            cs = self._ss_rot_cache.get(key)
+            if cs is None:
+                if len(self._ss_rot_cache) >= 2048:
+                    self._ss_rot_cache.clear()
+                cos, sin, _ = self.vis.rot_pos_emb(grid_thw)
+                cs = self._ss_rot_cache[key] = (torch.cat([cos, cos], dim=-1).to(self.C.dtype).clone(),
+                                                torch.cat([sin, sin], dim=-1).to(self.S.dtype).clone())
+            self.X[:M].copy_(x)
+            self.C[:M].copy_(cs[0])
+            self.S[:M].copy_(cs[1])
+            return
         cos, sin, _ = self.vis.rot_pos_emb(grid_thw)
         d = cos.shape[-1]
         self.X[:M].copy_(x)
@@ -844,6 +862,7 @@ class GlmVitGraphRunner:
         to the device."""
         self.graphs.clear()
         self.X = self.C = self.S = None
+        self._ss_rot_cache = {}
         self.pool = None
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
@@ -884,6 +903,7 @@ class GlmVitGraphRunner:
                 self._capture_all(self.vis.device)
         finally:
             torch.set_default_dtype(prev_dtype)
+            self._ss_rot_cache = {}   # drop the capture / self-check grids; serving fills it with the grids it sees
 
     def _capture_all(self, dev):
         vis = self.vis

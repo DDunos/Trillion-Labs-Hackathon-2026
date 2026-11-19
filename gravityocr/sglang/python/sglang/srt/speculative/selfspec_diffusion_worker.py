@@ -1007,7 +1007,7 @@ class SelfSpecDiffusionWorker:
         self._round_hist_update([c + 1 for c in js])
         if _ROUNDLOG:   # SS_ROUNDLOG=1 (measurement only): one line per round: wall time, batch size, committed and prompt signature per request
             import time as _time
-            print(f"[rl] {_time.time():.4f} {len(js)} {','.join(str(c + 1) for c in js)} "
+            print(f"[rl] {os.getpid()} {_time.time():.4f} {len(js)} {','.join(str(c + 1) for c in js)} "
                   f"{','.join(str(sum(r.origin_input_ids[-6:]) % 1000) for r in batch.reqs)} "
                   f"{','.join(str(len(r.output_ids)) for r in batch.reqs)}", flush=True)
         batch.forward_mode = ForwardMode.DECODE
@@ -1157,7 +1157,7 @@ class SelfSpecDiffusionWorker:
             r = self.target_worker.forward_batch_generation(mwb)
             if _ROUNDLOG:
                 import time as _time
-                print(f"[rl-p] {_time.time():.4f} {len(batch.reqs)} {int(batch.seq_lens_sum)}", flush=True)
+                print(f"[rl-p] {os.getpid()} {_time.time():.4f} {len(batch.reqs)} {int(batch.seq_lens_sum)}", flush=True)
             # the first generated token per req is the seed for that req's first decode block[0].
             nti = r.next_token_ids.view(-1)
             # write straight into the device-resident pool (no int() x bs D2H); only a readiness flag stays on the host.

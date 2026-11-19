@@ -1,0 +1,8 @@
+[spy] 스케줄러 프로세스 대기...
+[spy] PID=682268. 워밍업이 끝나기를 대기 (로그: /home/shadeform/runs/q_e02/output/team_process_1.log)...
+[spy] 기록 시작 (8초)
+Traceback (most recent call last):
+  File "/home/shadeform/spy_report.py", line 6, in <module>
+    for line in open(sys.argv[1], errors="replace"):
+IndexError: list index out of range
+cp: target '/tmp/spy_e02.txt' is not a directory
