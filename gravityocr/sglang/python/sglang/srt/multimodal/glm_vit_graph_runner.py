@@ -745,9 +745,17 @@ class GlmVitGraphRunner:
                     raise RuntimeError(f"shape {tuple(both.shape)} != {tuple(ref.shape)}")
                 diff = (both.float() - ref.float()).abs()
                 mx, mean, scale = float(diff.max()), float(diff.mean()), float(ref.float().abs().mean())
-                _p(f"BATCH vs single: 5 images max|diff|={mx:.4f} mean|diff|={mean:.5f} (ref mean|x|={scale:.4f})")
-                if not (mean <= 0.02 * scale + 1e-6) or mx != mx:
-                    raise RuntimeError(f"batched output differs from the single-image output (mean|diff| {mean:.5f} vs scale {scale:.4f})")
+                # 이미지별 평균 차이도 본다: 마스크나 색인이 틀리면 특정 이미지만 크게(수십 %) 어긋난다. 커널이 달라서 생기는
+                # bf16 반올림 차이는 24개 블록을 지나며 평균 3% 안팎이 된다 (SDPA vs 원본 Triton 때 0.00091 / 0.0323 과 같은 수준).
+                per, o = [], 0
+                for r in singles:
+                    n = r.shape[0]
+                    per.append(float(diff[o:o + n].mean()) / max(float(r.float().abs().mean()), 1e-9))
+                    o += n
+                _p(f"BATCH vs single: 5 images max|diff|={mx:.4f} mean|diff|={mean:.5f} (ref mean|x|={scale:.4f}) "
+                   f"per-image rel {[round(v, 3) for v in per]}")
+                if mx != mx or max(per) > 0.10:
+                    raise RuntimeError(f"batched output differs from the single-image output (per-image rel {per})")
                 # 2) 시간 비교: 480 패치 안팎 9장. 묶음 1회 vs 한 장씩 9회(그래프 재생)
                 bg = [(20, 24), (22, 22), (18, 26), (16, 30), (24, 24), (14, 28), (20, 20), (26, 26), (12, 20)]
                 bx = [self._rand(h * w, d_in, dev) for h, w in bg]
