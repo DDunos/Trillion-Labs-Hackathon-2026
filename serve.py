@@ -28,7 +28,11 @@ PORTS = [PORT + i for i in range(N_SERVERS)]
 URLS = [f"http://127.0.0.1:{p}" for p in PORTS]
 URL = URLS[0]
 CONCURRENCY = int(os.environ.get("CONCURRENCY", "48"))   # self-spec's default --max-running-requests
-MAX_TOKENS = 4096
+MAX_TOKENS = int(os.environ.get("MAX_TOKENS", "4096"))
+# 과제별 출력 길이 상한 (없으면 MAX_TOKENS). 모델이 같은 말을 반복하며 상한까지 가는 "폭주" 출력 하나가 있으면 그 요청이
+# 마지막까지 남아 전체 시간을 정한다. 정상 출력의 최대 길이보다 넉넉히 크게 잡아 폭주만 일찍 끊는다.
+TASK_MAXTOK = {t: int(os.environ[k]) for t, k in (("text", "MAXTOK_TEXT"), ("formula", "MAXTOK_FORMULA"), ("table", "MAXTOK_TABLE"))
+               if os.environ.get(k)}
 # --- instrumented variant (x00): 기본값은 레퍼런스와 동일하게 동작한다 ---
 ORDER = os.environ.get("ORDER", "manifest")     # manifest | task (table, formula, text 순) | size (파일 큰 순)
 RETRIES = int(os.environ.get("RETRIES", "2"))   # 실패한 크롭 재시도 횟수 (빈 답은 0점이라 표 1개 실패 = -1.6점)
@@ -155,10 +159,11 @@ def _flipped_png(image_path):
     return buf.getvalue()
 
 
-def ocr(image_path, prompt, flip=False, url=None):
+def ocr(image_path, prompt, flip=False, url=None, max_tokens=None):
     raw = _flipped_png(image_path) if flip else open(image_path, "rb").read()
     b64 = base64.b64encode(raw).decode()
-    body = {"model": "glm-ocr", "temperature": 0.0, "max_tokens": WARMUP_MAXTOK if flip else MAX_TOKENS,
+    mt = max_tokens or MAX_TOKENS
+    body = {"model": "glm-ocr", "temperature": 0.0, "max_tokens": min(WARMUP_MAXTOK, mt) if flip else mt,
             "messages": [{"role": "user", "content": [
                 {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
                 {"type": "text", "text": prompt}]}]}
@@ -189,7 +194,7 @@ def run_manifest(folder, limit=None, stats=None, flip=False):
         for tries in range(1, RETRIES + 2):
             try:   # 재시도는 다음 서버로 보낸다
                 text, toks = ocr(os.path.join(folder, m["image"]), m["prompt"], flip,
-                                 URLS[(m["_srv"] + tries - 1) % N_SERVERS])
+                                 URLS[(m["_srv"] + tries - 1) % N_SERVERS], TASK_MAXTOK.get(m.get("task")))
                 break
             except Exception as e:  # one bad crop must not sink the job
                 log(f"crop {m['id']} failed (try {tries}): {e}")
@@ -237,7 +242,7 @@ def report(name, stats):
     toks = sum(r[4] for r in rows)
     log(f"[stats] {name}: n={len(rows)} total={total:.2f}s order={ORDER} conc={CONCURRENCY} "
         f"servers={N_SERVERS} tokens={toks} tok/s={toks / total:.0f} retried={sum(1 for r in rows if r[5] > 1)} "
-        f"empty={sum(1 for r in rows if r[6] == 0)}")
+        f"empty={sum(1 for r in rows if r[6] == 0)} maxtok={MAX_TOKENS}/{TASK_MAXTOK or '-'}")
     log(f"[stats] 완료 시점: 50%={pct(0.5):.2f}s 90%={pct(0.9):.2f}s 95%={pct(0.95):.2f}s 99%={pct(0.99):.2f}s "
         f"100%={ends[-1]:.2f}s  (90%~100% 구간이 길면 꼬리가 병목)")
     for task in ("text", "formula", "table"):
