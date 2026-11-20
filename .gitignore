@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 weights/
 *.zip
+sub/
+*.zip
+__pycache__/
