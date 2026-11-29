@@ -1,7 +1,7 @@
 __pycache__/
 *.pyc
+.ipynb_checkpoints/
 weights/
 *.zip
 sub/
-*.zip
-__pycache__/
+*.so
