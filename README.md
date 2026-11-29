@@ -4,6 +4,23 @@ Trillion Labs Agent AI Hackathon 2026, Track 2 "Gravity OCR Speed Run" 제출 �
 
 GravityOCR 추론 시간을 평가 서버(L40S, test 402크롭) 기준 **10.95초에서 3.68초로 66% 줄였습니다.** 품질은 97.21에서 96.75이고 세 과제 모두 통과선 위입니다(text +0.65, formula +0.79, table +0.17). 최종 순위는 리더보드 6개 팀 중 4위입니다. 모델 가중치는 바꾸지 않았습니다.
 
+## 저장소 구성
+
+| 경로 | 내용 |
+|---|---|
+| `team.yaml`, `serve.py`, `gravityocr/` | 제출물. 평가 하네스가 읽는 파일이라 최상위에 둡니다. `gravityocr/`는 trida-stack의 같은 경로를 덮어쓰는 파일만 담습니다 |
+| `docs/PORTFOLIO.md` | 프로젝트 한 장 요약 |
+| `docs/REPORT.md` | 마지막 밤의 측정과 판단 기록 (시간 분해, 수락 길이 분포, 채택·기각) |
+| `docs/SUBMIT_LOG.md` | 에이전트가 남긴 서버 제출 기록 |
+| `docs/EXPERIMENTS_box1.md`, `EXPERIMENTS_box2.md`, `EXPERIMENTS_agent.md` | 박스별 실험 한 줄 기록 (설정, 시간) |
+| `docs/AGENT_BRIEF_box1.md` | 코딩 에이전트에게 준 작업 지시서 |
+| `tools/` | 빠른 러너, 출력 비교, 점수 조회, 제출 스크립트. `tools/sweeps/`는 실험 묶음 스크립트 |
+| `prof/` | 프로파일링 스크립트. `prof/data/`는 py-spy 결과 |
+| `logs/` | 실험 실행 로그 원본 |
+| `shelved/` | 검증하지 못해 쓰지 않은 코드 |
+
+`tools/`와 `prof/`의 스크립트는 대회 당시 GPU 박스의 경로(`~/eng`, `~/starting_kit`, `~/runs`)를 그대로 쓰고 있습니다. 기록용이며, 다른 환경에서 돌리려면 경로를 고쳐야 합니다.
+
 ## 결과
 
 | 제출 | 변경 | test 시간 | text / formula / table |
@@ -27,10 +44,10 @@ GravityOCR 추론 시간을 평가 서버(L40S, test 402크롭) 기준 **10.95�
 
 ## 최종 설정
 
-`team.yaml` 한 줄입니다 (제출 242, 281). 제출한 zip의 `team.yaml`이 정본입니다.
+저장소의 `team.yaml` 한 줄입니다. 최종 기록을 낸 제출(242, 281)의 zip에 들어 있던 것과 같습니다.
 
 ```yaml
-serve: WARMUP=all WARMUP_FLIP=1 SS_GLM_VIT_SDPA=1 TOKENIZER_WORKERS=1 SS_MM_DEVICE=cpu CONCURRENCY=402 SGLANG_MM_SKIP_COMPUTE_HASH=1 SS_MM_MAXPIX_TEXT=80000 SS_MM_MAXPIX_FORMULA=80000 SS_MM_MAXPIX_TABLE=401408 DRAFT=25 SS_HEAD_IDS=1 ORDER=long MAXTOK_TEXT=1024 MAXTOK_FORMULA=768 MAXTOK_TABLE=1536 SS_MM_VALCACHE=1 LANES=table,formula/text DRAFT_LIST=25,9 MPS=1 N_SERVERS=2 MAXREQ=64 python3 serve.py
+serve: SS_MM_VALCACHE=1 LANES=table,formula/text DRAFT_LIST=25,9 WARMUP=all WARMUP_FLIP=1 SS_GLM_VIT_SDPA=1 TOKENIZER_WORKERS=1 SS_MM_DEVICE=cpu CONCURRENCY=402 SGLANG_MM_SKIP_COMPUTE_HASH=1 SS_MM_MAXPIX_TEXT=80000 SS_MM_MAXPIX_FORMULA=80000 SS_MM_MAXPIX_TABLE=401408 DRAFT=25 SS_HEAD_IDS=1 ORDER=long MAXTOK_TEXT=1024 MAXTOK_FORMULA=768 MAXTOK_TABLE=1536 MPS=1 N_SERVERS=2 MAXREQ=64 python3 serve.py
 ```
 
 평가 하네스는 정해진 환경 변수만 넘겨주므로 설정은 전부 `serve:` 명령 앞에 붙였습니다.
@@ -142,7 +159,7 @@ MPS 뒤에는 GPU 계산량이 한계가 됐습니다. 서버 1대 시절에 효
 
 ```bash
 cd ~/starting_kit
-python3 local_run.py --team ../my-team --dev-set ../dev-set
+python3 local_run.py --team <이 저장소 경로> --dev-set ../dev-set
 ```
 
 로그의 `[reference] [stats]` 줄에 과제별 지연, 토큰 수, 재시도 수, 서버별 완료 시각이 나옵니다. `MPS: daemon started`가 보이면 MPS가 켜진 것입니다.
