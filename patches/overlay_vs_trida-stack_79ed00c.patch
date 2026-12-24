@@ -1,0 +1,1350 @@
+diff --git a/python/sglang/srt/layers/logits_processor.py b/python/sglang/srt/layers/logits_processor.py
+index 662cc25..c63eae9 100644
+--- a/python/sglang/srt/layers/logits_processor.py
++++ b/python/sglang/srt/layers/logits_processor.py
+@@ -15,6 +15,7 @@
+ 
+ import dataclasses
+ import logging
++import os
+ from typing import Any, Dict, List, Optional, Tuple, Union
+ 
+ import torch
+@@ -61,6 +62,86 @@ logger = logging.getLogger(__name__)
+ 
+ _is_npu = is_npu()
+ 
++# [team RCO] SS_HEAD_IDS=1 (self-spec greedy servers only): on TARGET_VERIFY forwards (the self-spec draft and verify) return the
++# argmax token ids instead of the logits. The stock path writes the whole [rows, vocab] logits into a float32 buffer
++# (_copy_logits_to_buffer) and the two consumers (the draft's argmax and NgramVerifyInput._greedy_verify) then read it back only
++# to take an argmax. Here the argmax is taken on the bf16 matmul result directly: same values, no float32 copy, and the forward's
++# output is rows int64 instead of rows x vocab float32. next_token_logits then holds the ids as an int64 [rows, 1] tensor; the
++# two consumers recognise the integer dtype. Only valid for plain greedy requests (no sampling, penalties, grammar, logprobs).
++_SS_HEAD_IDS = os.environ.get("SS_HEAD_IDS", "0") == "1"
++_ss_head_logged = False
++# [team RCO] SS_HEAD_DRAFT_VOCAB=1 (needs SS_HEAD_IDS=1): the DRAFT forward scores its mask rows against a reduced vocabulary.
++# The draft only proposes tokens; the VERIFY forward (full vocabulary, unchanged) decides every committed token, and the draft's
++# seed row (row 0 of each K-row window, whose argmax a0 is committed without verification) keeps the full vocabulary. So the
++# committed tokens are the same; a token outside the reduced set can only end that round's accepted run early.
++# Reduced set = tokens used by the dev targets + special tokens + tokens made only of characters from the scripts OCR output
++# uses here (ASCII, Hangul, Latin, Greek, punctuation, math and box symbols, fullwidth forms) + byte-fallback tokens.
++_SS_HEAD_DRAFT_VOCAB = _SS_HEAD_IDS and os.environ.get("SS_HEAD_DRAFT_VOCAB", "0") == "1"
++_ss_dv = {"state": 0, "w": None, "lut": None}     # state: 0 not built, 1 ready, -1 failed (full vocabulary)
++
++_SS_KEEP_RANGES = (
++    (0x0009, 0x000D), (0x0020, 0x007E), (0x00A0, 0x024F), (0x0370, 0x03FF), (0x1100, 0x11FF), (0x2000, 0x27BF),
++    (0x2900, 0x2BFF), (0x3000, 0x303F), (0x3130, 0x318F), (0x3200, 0x33FF), (0xAC00, 0xD7A3), (0xFE30, 0xFE6F),
++    (0xFF00, 0xFFEF),
++)
++
++
++def _ss_char_ok(ch: str) -> bool:
++    c = ord(ch)
++    return c == 0xFFFD or any(lo <= c <= hi for lo, hi in _SS_KEEP_RANGES)
++
++
++def _ss_build_draft_vocab(weight: torch.Tensor, vocab_size: int):
++    """Returns (w_small [Vs, H], lut int64 [Vs] -> original id), or None to keep the full vocabulary."""
++    import json
++    import time
++
++    from tokenizers import Tokenizer
++
++    t0 = time.perf_counter()
++    model_path = get_global_server_args().model_path
++    tok = Tokenizer.from_file(os.path.join(model_path, "tokenizer.json"))
++    n_tok = min(vocab_size, weight.shape[0])
++    keep = set()
++    n_script = 0
++    for i in range(n_tok):
++        text = tok.decode([i], skip_special_tokens=False)
++        if text == "" or all(_ss_char_ok(ch) for ch in text):   # "" = special / control tokens
++            keep.add(i)
++            n_script += 1
++    n_dev = 0
++    dev = os.environ.get("TRACK2_DEV_DIR", "")
++    path = os.path.join(dev, "targets.jsonl") if dev else ""
++    if path and os.path.exists(path):
++        texts = []
++        for line in open(path, encoding="utf-8"):
++            line = line.strip()
++            if not line:
++                continue
++            try:
++                row = json.loads(line)
++            except Exception:
++                continue
++            vals = row.values() if isinstance(row, dict) else [row]
++            texts.extend(v for v in vals if isinstance(v, str))
++        for enc in tok.encode_batch(texts, add_special_tokens=False):
++            for i in enc.ids:
++                if i < n_tok and i not in keep:
++                    keep.add(i)
++                    n_dev += 1
++    for i in tok.get_added_tokens_decoder().keys():
++        if i < n_tok:
++            keep.add(int(i))
++    ids = sorted(keep)
++    if len(ids) < 1000 or len(ids) > 0.8 * n_tok:
++        print(f"[ss-head] draft vocab: reduced set has {len(ids)} of {n_tok} tokens -> not worth it, full vocabulary kept", flush=True)
++        return None
++    lut = torch.tensor(ids, dtype=torch.int64, device=weight.device)
++    w_small = weight.index_select(0, lut).contiguous()
++    print(f"[ss-head] draft vocab: {len(ids)} of {n_tok} tokens ({n_script} by script, +{n_dev} from dev targets) "
++          f"built in {time.perf_counter() - t0:.1f} s", flush=True)
++    return w_small, lut
++
+ 
+ @dataclasses.dataclass
+ class LogitsProcessorOutput:
+@@ -292,7 +373,10 @@ class LogitsProcessor(nn.Module):
+         aux_hidden_states: Optional[torch.Tensor] = None,
+         hidden_states_before_norm: Optional[torch.Tensor] = None,
+     ) -> LogitsProcessorOutput:
++        _ss_role = None
+         if isinstance(logits_metadata, ForwardBatch):
++            if _SS_HEAD_DRAFT_VOCAB:
++                _ss_role = getattr(getattr(logits_metadata, "spec_info", None), "selfspec_role", None)
+             logits_metadata = LogitsMetadata.from_forward_batch(logits_metadata)
+ 
+         # Multi-item scoring only for prefill-only requests.
+@@ -337,6 +421,20 @@ class LogitsProcessor(nn.Module):
+         del hidden_states
+ 
+         if not logits_metadata.extend_return_logprob:
++            if (
++                _SS_HEAD_IDS
++                and logits_metadata.forward_mode.is_target_verify()
++                and sample_indices is None
++                and hasattr(lm_head, "weight")
++                and not hasattr(lm_head, "set_lora")
++                and not self.do_tensor_parallel_all_gather
++                and not self.do_tensor_parallel_all_gather_dp_attn
++            ):
++                return LogitsProcessorOutput(
++                    next_token_logits=self._ss_head_ids(pruned_states, lm_head, _ss_role).view(-1, 1),
++                    hidden_states=hidden_states_to_store,
++                    mm_input_embeds=logits_metadata.mm_input_embeds,
++                )
+             # Compute logits for both input and sampled tokens.
+             logits = self._get_logits(pruned_states, lm_head, logits_metadata)
+             sampled_logits = (
+@@ -396,6 +494,44 @@ class LogitsProcessor(nn.Module):
+             mm_input_embeds=logits_metadata.mm_input_embeds,
+         )
+ 
++    def _ss_head_ids(self, hidden_states: torch.Tensor, lm_head, role: Optional[str] = None) -> torch.Tensor:
++        """SS_HEAD_IDS=1: argmax token id of every row, int64 [rows]. logit_scale (> 0) and the tanh soft cap are monotonic,
++        so they do not change the argmax and are skipped."""
++        global _ss_head_logged
++        w = lm_head.weight
++        if _SS_HEAD_DRAFT_VOCAB and role == "draft":
++            if _ss_dv["state"] == 0:
++                try:
++                    built = _ss_build_draft_vocab(w, self.vocab_size)
++                    if built is None:
++                        _ss_dv["state"] = -1
++                    else:
++                        _ss_dv["w"], _ss_dv["lut"] = built
++                        _ss_dv["state"] = 1
++                except Exception as e:      # the reduced set only changes speed: on any failure keep the full vocabulary
++                    _ss_dv["state"] = -1
++                    print(f"[ss-head] draft vocab OFF ({type(e).__name__}: {str(e)[:200]})", flush=True)
++            K = int(get_global_server_args().speculative_num_draft_tokens or 0)
++            rows = hidden_states.shape[0]
++            if _ss_dv["state"] == 1 and K > 1 and rows % K == 0:
++                h = hidden_states.to(w.dtype).view(rows // K, K, -1)
++                ids = torch.empty((rows // K, K), dtype=torch.int64, device=h.device)
++                seed = torch.matmul(h[:, 0], w.T)                       # seed rows: full vocabulary (a0 is committed unverified)
++                if seed.shape[1] > self.vocab_size:
++                    seed = seed[:, : self.vocab_size]
++                ids[:, 0] = seed.argmax(dim=-1)
++                small = torch.matmul(h[:, 1:].reshape(-1, h.shape[-1]), _ss_dv["w"].T)   # mask rows: reduced vocabulary
++                ids[:, 1:] = _ss_dv["lut"][small.argmax(dim=-1)].view(rows // K, K - 1)
++                return ids.view(-1)
++        logits = torch.matmul(hidden_states.to(w.dtype), w.T)
++        if logits.shape[1] > self.vocab_size:
++            logits = logits[:, : self.vocab_size]
++        if not _ss_head_logged:
++            _ss_head_logged = True
++            print(f"[ss-head] SS_HEAD_IDS=1: argmax ids returned from the logits processor "
++                  f"(rows={logits.shape[0]} vocab={logits.shape[1]} dtype={logits.dtype})", flush=True)
++        return logits.argmax(dim=-1)
++
+     def _get_pruned_states(
+         self,
+         hidden_states: torch.Tensor,
+diff --git a/python/sglang/srt/managers/mm_utils.py b/python/sglang/srt/managers/mm_utils.py
+index 918b564..4dc66a0 100644
+--- a/python/sglang/srt/managers/mm_utils.py
++++ b/python/sglang/srt/managers/mm_utils.py
+@@ -41,6 +41,64 @@ _is_npu = is_npu()
+ TensorTransportMode = Literal["cuda_ipc", "auto", "default"]
+ 
+ 
++# ---- [team RCO] SS_PF_ASYNC=1 (default off): no host<->GPU synchronisation inside the multimodal prefill ---------------
++# The stock prefill blocks the scheduler thread on the GPU several times per batch: a pageable host->device copy of every
++# image's pixels (waits for the previous image's ViT), mask.sum().item() (waits for the last ViT), torch.where(mask)
++# (nonzero) and the device->host "offload" of the pixels after the ViT. While it is blocked, the host cannot issue the
++# decoder's prefill forward, so the GPU then idles while Python launches those kernels. With the switch on:
++#   pixels  : copied into a persistent page-locked staging buffer, then a truly asynchronous H2D copy (same bytes);
++#             the item keeps its original CPU tensor (so there is nothing to offload back afterwards);
++#   .item() : the number of image tokens of the chunk is computed on the host from the item offsets; the stock check
++#             (and its sync) only runs when that host count disagrees with the embedding length;
++#   scatter : cumsum + gather + where on the device (same values as input_embeds[indices] = embedding, no nonzero).
++# The values written are identical to the stock path; only the order "host waits / GPU runs" changes.
++import os as _ss_os
++
++_SS_PF_ASYNC = _ss_os.environ.get("SS_PF_ASYNC", "0") == "1"
++_SS_STAGE_BYTES = int(_ss_os.environ.get("SS_PF_STAGE_MB", "192") or 192) << 20
++_ss_stage = {"buf": None, "off": 0, "n": 0, "wraps": 0, "skipped_item": 0, "fallback_item": 0}
++
++
++def _ss_stage_to_device(t: torch.Tensor, device) -> torch.Tensor:
++    """pageable CPU tensor -> device through the page-locked staging ring (asynchronous copy)."""
++    nbytes = t.numel() * t.element_size()
++    if nbytes == 0 or nbytes > _SS_STAGE_BYTES // 2:
++        return t.to(device, non_blocking=True)
++    st = _ss_stage
++    if st["buf"] is None:
++        st["buf"] = torch.empty(_SS_STAGE_BYTES, dtype=torch.uint8, pin_memory=True)
++        print(f"[ss-pf-async] ON: page-locked staging ring {_SS_STAGE_BYTES >> 20} MB", flush=True)
++    off = (st["off"] + 63) & ~63
++    if off + nbytes > _SS_STAGE_BYTES:
++        # ring wrap: every copy issued so far must have left the buffer before it is rewritten
++        torch.cuda.current_stream().synchronize()
++        st["wraps"] += 1
++        off = 0
++    dst = st["buf"][off : off + nbytes].view(t.dtype).view(t.shape)
++    dst.copy_(t)
++    st["off"] = off + nbytes
++    st["n"] += 1
++    if st["n"] in (1, 100, 1000) or st["n"] % 5000 == 0:
++        print(f"[ss-pf-async] {st['n']} staged copies, ring wraps {st['wraps']}, .item() skipped {st['skipped_item']} / "
++              f"kept {st['fallback_item']}", flush=True)
++    return dst.to(device, non_blocking=True)
++
++
++def _ss_host_mm_tokens(items_size, prefix_length, extend_length, items_offset_list) -> int:
++    """image tokens inside the chunks of this batch, from the host-side item offsets (inclusive [start, end])."""
++    n = 0
++    for i in range(min(len(items_size) - 1, len(prefix_length))):
++        if items_size[i] == items_size[i + 1]:
++            continue
++        lo = prefix_length[i]
++        hi = lo + (extend_length[i] if i < len(extend_length) else 0) - 1
++        for start, end in items_offset_list[i]:
++            a, b = max(start, lo), min(end, hi)
++            if b >= a:
++                n += b - a + 1
++    return n
++
++
+ _GPU_FEATURE_BUFFER: Optional[torch.Tensor] = None
+ _BUFFER_OFFSET = 0
+ 
+@@ -465,9 +523,22 @@ def _move_items_to_device(
+     """Move item features to the target device (in-place, non-blocking)."""
+     for item in items:
+         if isinstance(item.feature, torch.Tensor) and item.feature.device != device:
++            if _SS_PF_ASYNC and item.feature.device.type == "cpu" and torch.device(device).type == "cuda":
++                item._ss_cpu_feature = item.feature          # restored after the ViT (_ss_restore_cpu_features)
++                item.feature = _ss_stage_to_device(item.feature, device)
++                continue
+             item.feature = item.feature.to(device, non_blocking=True)
+ 
+ 
++def _ss_restore_cpu_features(items: List[MultimodalDataItem]) -> None:
++    """SS_PF_ASYNC=1: give the items back their original CPU pixels (the stock path copies the device tensor back to the
++    CPU after the forward, a blocking device->host copy of the same bytes)."""
++    for item in items:
++        cpu = item.__dict__.pop("_ss_cpu_feature", None)
++        if cpu is not None:
++            item.feature = cpu
++
++
+ def _get_chunked_embedding_full(
+     data_embedding_func: DataEmbeddingFunc,
+     embedding_items_per_req: List[MultimodalDataItem],
+@@ -488,6 +559,8 @@ def _get_chunked_embedding_full(
+     if embedding_per_req is None:
+         _move_items_to_device(embedding_items_per_req, device)
+         embedding = data_embedding_func(embedding_items_per_req)
++        if _SS_PF_ASYNC:
++            _ss_restore_cpu_features(embedding_items_per_req)
+         embedding_per_req = (
+             EmbeddingResult(embedding=embedding)
+             if isinstance(embedding, torch.Tensor)
+@@ -561,6 +634,8 @@ def _get_chunked_embedding_by_item(
+         miss_item_list = [item for _, item, _, _ in miss_items]
+         _move_items_to_device(miss_item_list, device)
+         all_miss_embedding = data_embedding_func(miss_item_list)
++        if _SS_PF_ASYNC:
++            _ss_restore_cpu_features(miss_item_list)
+         all_miss_embedding = all_miss_embedding.reshape(
+             -1, all_miss_embedding.shape[-1]
+         )
+@@ -741,6 +816,15 @@ def get_embedding_and_mask(
+         torch.npu.current_stream().synchronize()
+     special_multimodal_mask = _get_multimodal_mask(input_ids, placeholder_tensor)
+     # 3. Adjust embedding length if needed
++    if _SS_PF_ASYNC:
++        try:
++            _n_host = _ss_host_mm_tokens(items_size, prefix_length, extend_length, items_offset_list)
++        except Exception:
++            _n_host = -1
++        if _n_host == embedding.shape[0]:
++            _ss_stage["skipped_item"] += 1
++            return embedding, special_multimodal_mask, input_ids
++        _ss_stage["fallback_item"] += 1
+     embedding = _adjust_embedding_length(embedding, special_multimodal_mask, logger)
+     return embedding, special_multimodal_mask, input_ids
+ 
+@@ -873,6 +957,14 @@ def embed_mm_inputs(
+         if embedding is None or mask is None:
+             continue
+         # in-place update
++        if _SS_PF_ASYNC and not use_deepstack.get(modality, None) and input_embeds.dim() == 2 and embedding.dim() == 2:
++            # same values as the indexed assignment below, without nonzero's device->host sync: row r of the masked
++            # positions (in order) takes embedding[r]
++            _m = mask.squeeze(dim=-1)
++            _rows = (torch.cumsum(_m, dim=0) - 1).clamp_(min=0, max=embedding.shape[0] - 1)
++            _emb = embedding.to(input_embeds.device, input_embeds.dtype)
++            input_embeds = torch.where(mask, _emb[_rows], input_embeds)
++            continue
+         indices = torch.where(mask.squeeze(dim=-1))[0]
+         input_embeds[indices] = embedding.to(input_embeds.device, input_embeds.dtype)
+         if use_deepstack.get(modality, None):
+diff --git a/python/sglang/srt/multimodal/glm_vit_graph_runner.py b/python/sglang/srt/multimodal/glm_vit_graph_runner.py
+index 13beb29..a41ef72 100644
+--- a/python/sglang/srt/multimodal/glm_vit_graph_runner.py
++++ b/python/sglang/srt/multimodal/glm_vit_graph_runner.py
+@@ -57,6 +57,381 @@ from typing import Dict, List, Mapping, NamedTuple, Optional, Tuple
+ import torch
+ 
+ MAXM_VAR = "SS_GLM_VIT_GRAPH_MAXM"
++# ---- hackathon (x30): FA3 가 없는 GPU(L40S, sm_89)에서도 ViT CUDA 그래프를 쓰기 위한 스위치 -------------------
++#   SS_GLM_VIT_SDPA=1 : ViT 어텐션 백엔드가 FA3 가 아니면(L40S 는 VisionTritonAttention) 각 블록의 백엔드를
++#                       "한 시퀀스 전용 SDPA" 래퍼로 감싼 뒤 그래프를 캡처한다. 크롭 1장 = 시퀀스 1개 = 마스크 없는
++#                       전체 어텐션이라 torch 의 scaled_dot_product_attention 한 번이면 된다 (호스트 동기화, H2D 복사 없음).
++#                       그 밖의 호출(여러 이미지, 텐서 cu_seqlens)은 원래 백엔드로 넘긴다.
++#   SS_GLM_VIT_TIME=1 : ViT 호출 시간을 잰다(호출 전후 cuda.synchronize). 그래프가 꺼져 있어도 러너를 설치해서
++#                       원본 eager 경로의 시간을 잴 수 있다. 측정용이며 약간의 오버헤드가 있다.
++_SS_SDPA = os.environ.get("SS_GLM_VIT_SDPA", "0") == "1"
++_SS_TIME = os.environ.get("SS_GLM_VIT_TIME", "0") == "1"
++# ---- hackathon (x150): 프리필 배치 안의 이미지들을 ViT 한 번에 묶어 돌린다 ---------------------------------------
++#   배경(x140 측정): ViT 는 요청마다 따로 호출된다. 호출당 약 2.3ms + 패치당 4.6us 라서 402회 호출의 고정비가 약 0.9초.
++#   SS_VIT_BATCH=1        : 한 프리필 배치에서 ViT 가 필요한 이미지를 모아 한 번의 eager 호출로 계산한다(SS_GLM_VIT_SDPA=1 필요).
++#                           토큰별 연산(정규화, MLP, 패치 임베딩, 2x2 병합)은 이어 붙인 채로 그대로 돌고, 어텐션만
++#                           이미지별로 분리한다: 길이가 비슷한 이미지끼리 묶어 패딩 + 키 마스크로 SDPA 한 번.
++#   SS_VIT_BATCH_MIN=3    : 모인 이미지가 이 수보다 적으면 원래 경로(이미지별 그래프 재생)로 둔다.
++#   SS_VIT_BATCH_MAXTOK=12288 : 한 번의 ViT 호출에 넣는 패치 수 상한. 넘으면 여러 번으로 나눈다.
++#   SS_VIT_BATCH_RATIO=1.5: 한 묶음 안에서 (가장 긴 길이 / 가장 짧은 길이) 상한. 크면 묶음 수(커널 수)가 줄고 패딩 낭비가 는다.
++_SS_VB = os.environ.get("SS_VIT_BATCH", "0") == "1"
++_SS_VB_MIN = int(os.environ.get("SS_VIT_BATCH_MIN", "3") or 3)
++_SS_VB_MAXTOK = int(os.environ.get("SS_VIT_BATCH_MAXTOK", "12288") or 12288)
++_SS_VB_RATIO = float(os.environ.get("SS_VIT_BATCH_RATIO", "1.5") or 1.5)
++
++
++#   SS_SCHED_PROF=1|2 : 스케줄러 루프의 단계별 누적 시간을 100 배치마다 출력한다 ("[ss-prof] ...").
++#                       2 는 run_batch 끝에서 cuda.synchronize 를 해서 GPU 시간을 run_batch 에 귀속시킨다(측정용, 약간 느려짐).
++_SS_PROF = int(os.environ.get("SS_SCHED_PROF", "0") or 0)
++_SS_PF_ASYNC = os.environ.get("SS_PF_ASYNC", "0") == "1"   # see managers/mm_utils.py
++
++
++def _install_sched_prof():
++    """스케줄러 프로세스에서 한 번 호출. Scheduler 의 루프 메서드를 감싸 누적 시간을 잰다."""
++    import collections
++    import sys
++
++    mod = sys.modules.get("sglang.srt.managers.scheduler")
++    S = getattr(mod, "Scheduler", None) if mod is not None else None
++    if S is None or getattr(mod, "_ss_prof_installed", False):
++        return
++    mod._ss_prof_installed = True
++    acc, cnt, extra = collections.defaultdict(float), collections.defaultdict(int), collections.defaultdict(int)
++    st = {"n": 0, "t": time.perf_counter()}
++
++    def report():
++        now = time.perf_counter()
++        parts = []
++        for k in sorted(acc, key=lambda k: -acc[k]):
++            more = f", bs {extra[k] / cnt[k]:.1f}" if extra.get(k) else ""
++            parts.append(f"{k}={acc[k]:.2f}s({cnt[k]}x, {acc[k] / max(cnt[k], 1) * 1e3:.1f}ms{more})")
++        _pp(f"batches={st['n']} interval={now - st['t']:.2f}s | " + " ".join(parts))
++        acc.clear(); cnt.clear(); extra.clear()
++        st["t"] = now
++
++    def wrap(owner, name, key_fn=None, is_static=False):
++        orig = getattr(owner, name, None)
++        if orig is None:
++            _pp(f"skip {name}: not found")
++            return
++
++        def w(*a, **k):
++            t = time.perf_counter()
++            try:
++                out = orig(*a, **k)
++                if _SS_PROF >= 2 and name == "run_batch":
++                    torch.cuda.synchronize()
++                return out
++            finally:
++                key = name
++                if key_fn is not None:
++                    try:
++                        key, n_extra = key_fn(a)
++                        extra[key] += n_extra
++                    except Exception:
++                        key = name
++                acc[key] += time.perf_counter() - t
++                cnt[key] += 1
++                if name == "process_batch_result":
++                    st["n"] += 1
++                    if st["n"] % 100 == 0:
++                        report()
++
++        setattr(owner, name, staticmethod(w) if is_static else w)
++
++    def run_key(a):
++        batch = a[1]
++        mode = "prefill" if batch.forward_mode.is_extend() else "decode"
++        return f"run_batch[{mode}]", len(batch.reqs)
++
++    # 요청 도착 곡선: 스케줄러가 요청을 받은 시각을 묶음(1초 넘게 조용하면 새 묶음)의 첫 요청 기준으로 50건마다 찍는다.
++    # 마지막 요청이 언제 도착하는지 보면 병목이 앞단(HTTP, 전처리)인지 뒷단(스케줄러, GPU)인지 갈린다.
++    arr = {"t0": 0.0, "last": 0.0, "n": 0}
++    orig_hgr = getattr(S, "handle_generate_request", None)
++    if orig_hgr is not None:
++        def hgr(self, *a, **k):
++            now = time.perf_counter()
++            if now - arr["last"] > 1.0:
++                arr["t0"], arr["n"] = now, 0
++            arr["last"] = now
++            arr["n"] += 1
++            if arr["n"] % 50 == 0:
++                try:
++                    extra_s = f" waiting={len(self.waiting_queue)} running={len(self.running_batch.reqs)}"
++                except Exception:
++                    extra_s = ""
++                print(f"[ss-arr] n={arr['n']} t={now - arr['t0']:.2f}s{extra_s}", flush=True)
++            return orig_hgr(self, *a, **k)
++        S.handle_generate_request = hgr
++
++    for name in ("recv_requests", "process_input_requests", "get_next_batch_to_run", "process_batch_result"):
++        wrap(S, name)
++    wrap(S, "run_batch", key_fn=run_key)
++    sb = sys.modules.get("sglang.srt.managers.schedule_batch")
++    mi = getattr(sb, "MultimodalInputs", None) if sb is not None else None
++    if mi is not None:
++        wrap(mi, "from_processor_output", key_fn=lambda a: ("  (mm hash: from_processor_output)", 0), is_static=True)
++    _pp(f"installed (level {_SS_PROF}); a line every 100 batches")
++
++
++def _pp(msg: str) -> None:
++    print(f"[ss-prof] {msg}", flush=True)
++
++
++#   SS_PREFILL_MIN=N     : 대기 중인 새 요청이 N 개 미만이면 prefill 을 미루고 디코드 라운드를 먼저 돈다 (기본 0 = 끔).
++#                          요청이 한두 개씩 도착할 때마다 작은 prefill 배치를 돌리는 대신, 모아서 큰 배치로 한 번에 처리한다.
++#                          prefill 은 CUDA 그래프 없이 도는 eager forward 라서 배치마다 고정 호스트 비용이 든다.
++#   SS_PREFILL_MAXSKIP=K : 연속으로 K 번 미뤘으면 개수와 상관없이 prefill 한다 (기본 4). 꼬리에서 요청이 굶지 않게 한다.
++_SS_PF_MIN = int(os.environ.get("SS_PREFILL_MIN", "0") or 0)
++_SS_PF_MAXSKIP = int(os.environ.get("SS_PREFILL_MAXSKIP", "4") or 4)
++
++
++def _install_prefill_gate():
++    import sys
++
++    mod = sys.modules.get("sglang.srt.managers.scheduler")
++    S = getattr(mod, "Scheduler", None) if mod is not None else None
++    if S is None or getattr(mod, "_ss_gate_installed", False):
++        return
++    orig = getattr(S, "get_new_batch_prefill", None)
++    if orig is None:
++        print("[ss-gate] skip: Scheduler.get_new_batch_prefill not found", flush=True)
++        return
++    mod._ss_gate_installed = True
++    st = {"skips": 0, "n_skip": 0, "n_run": 0, "n_req": 0}
++
++    def gated(self):
++        try:
++            nwait = len(self.waiting_queue)
++            rb = self.running_batch
++            running = 0 if rb is None else len(rb.reqs)
++            chunked = getattr(self, "chunked_req", None) is not None
++        except Exception:
++            return orig(self)
++        # 이번에 실제로 받아들일 수 있는 수 = min(대기 수, 빈 자리). 열린 루프에서는 대기열이 항상 길어서
++        # 배치 크기를 정하는 것은 빈 자리(끝난 요청 수)다. 빈 자리가 MIN 개 쌓일 때까지 디코드만 돈다.
++        try:
++            free = int(self.max_running_requests) - running
++        except Exception:
++            free = nwait
++        admit = min(nwait, free)
++        if nwait > 0 and admit < _SS_PF_MIN and running > 0 and not chunked and st["skips"] < _SS_PF_MAXSKIP:
++            st["skips"] += 1
++            st["n_skip"] += 1
++            return None
++        st["skips"] = 0
++        ret = orig(self)
++        if ret is not None:
++            st["n_run"] += 1
++            st["n_req"] += len(ret.reqs)
++            if st["n_run"] % 20 == 0:
++                print(f"[ss-gate] prefill batches={st['n_run']} avg bs={st['n_req'] / st['n_run']:.1f} "
++                      f"delayed passes={st['n_skip']}", flush=True)
++        return ret
++
++    S.get_new_batch_prefill = gated
++    print(f"[ss-gate] installed: min={_SS_PF_MIN} maxskip={_SS_PF_MAXSKIP}", flush=True)
++
++
++class _SsBatchPlan:
++    """여러 이미지를 이어 붙여 한 번에 돌릴 때, 어텐션만 이미지별로 분리하기 위한 색인. ViT 호출당 한 번 만들고 24개 블록이 같이 쓴다.
++
++    lens: 이미지별 패치 수(이어 붙인 순서). 길이순으로 정렬해 (최장 / 최단) <= ratio 인 것끼리 묶는다.
++      * 이미지 1장짜리 묶음: 그 구간만 잘라 마스크 없는 SDPA (한 장 경로와 같은 커널).
++      * 여러 장 묶음: [B, L] 로 모으고(패딩 자리는 그 이미지의 첫 토큰을 가리킨다) 키 마스크 [B,1,1,L] 로 패딩 키를 가린다.
++        길이가 모두 같으면 마스크 없이 돈다. 결과는 유효 자리만 원래 위치로 되돌린다.
++    색인은 호스트에서 만들어 한 번에 올린다(블록 안에서는 동기화가 없다)."""
++
++    def __init__(self, lens, device, ratio=1.5):
++        import numpy as np
++
++        lens = [int(n) for n in lens]
++        offs = [0]
++        for n in lens:
++            offs.append(offs[-1] + n)
++        self.total = offs[-1]
++        order = sorted(range(len(lens)), key=lambda i: lens[i])
++        groups, cur = [], [order[0]]
++        for i in order[1:]:
++            if lens[i] <= lens[cur[0]] * ratio:
++                cur.append(i)
++            else:
++                groups.append(cur)
++                cur = [i]
++        groups.append(cur)
++        self.ops = []           # ("one", start, end) | ("grp", B, L, gather[B*L], mask|None, pad_pos|None, flat_pos)
++        self.n_groups = len(groups)
++        self.pad_tokens = 0
++        for g in groups:
++            if len(g) == 1:
++                i = g[0]
++                self.ops.append(("one", offs[i], offs[i + 1]))
++                continue
++            B, L = len(g), max(lens[i] for i in g)
++            gather = np.empty((B, L), dtype=np.int64)
++            valid = np.zeros((B, L), dtype=bool)
++            for r, i in enumerate(g):
++                n = lens[i]
++                gather[r, :n] = np.arange(offs[i], offs[i] + n)
++                gather[r, n:] = offs[i]
++                valid[r, :n] = True
++            same = bool(valid.all())
++            self.pad_tokens += int(B * L - valid.sum())
++            flat_pos = torch.from_numpy(gather[valid]).to(device)                 # 유효 자리의 원래 위치 (행 우선)
++            gather_t = torch.from_numpy(gather.reshape(-1)).to(device)
++            mask = None if same else torch.from_numpy(valid).to(device).view(B, 1, 1, L)
++            pad_pos = None if same else torch.from_numpy(np.flatnonzero(valid.reshape(-1))).to(device)
++            self.ops.append(("grp", B, L, gather_t, mask, pad_pos, flat_pos))
++
++    def attend(self, q, k, v):
++        sdpa = torch.nn.functional.scaled_dot_product_attention
++        out = torch.empty_like(q)
++        H, D = q.shape[1], q.shape[2]
++        for op in self.ops:
++            if op[0] == "one":
++                _, a, e = op
++                o = sdpa(q[a:e].transpose(0, 1).unsqueeze(0), k[a:e].transpose(0, 1).unsqueeze(0),
++                         v[a:e].transpose(0, 1).unsqueeze(0))
++                out[a:e] = o.squeeze(0).transpose(0, 1)
++                continue
++            _, B, L, gather, mask, pad_pos, flat_pos = op
++            qg = q.index_select(0, gather).view(B, L, H, D).transpose(1, 2)
++            kg = k.index_select(0, gather).view(B, L, H, D).transpose(1, 2)
++            vg = v.index_select(0, gather).view(B, L, H, D).transpose(1, 2)
++            o = sdpa(qg, kg, vg, attn_mask=mask).transpose(1, 2).reshape(B * L, H, D)
++            if pad_pos is not None:
++                o = o.index_select(0, pad_pos)
++            out.index_copy_(0, flat_pos, o)
++        return out
++
++
++class _SsOneSeqSdpa(torch.nn.Module):
++    """VisionAttention.qkv_backend 자리에 들어간다. q/k/v: [tokens, heads, head_dim]."""
++
++    def __init__(self, orig):
++        super().__init__()
++        self.orig = orig
++
++    def forward(self, q, k, v, cu_seqlens=None, bsz=None, seq_len=None, **kwargs):
++        if isinstance(cu_seqlens, list):
++            if int(cu_seqlens[1]) == q.shape[0]:            # [cu_gpu, max_seqlen]: 시퀀스 하나가 전부를 덮는다
++                out = torch.nn.functional.scaled_dot_product_attention(
++                    q.transpose(0, 1).unsqueeze(0), k.transpose(0, 1).unsqueeze(0), v.transpose(0, 1).unsqueeze(0)
++                )
++                return out.squeeze(0).transpose(0, 1).contiguous()
++            if len(cu_seqlens) > 2 and cu_seqlens[2] is not None and cu_seqlens[2].total == q.shape[0]:
++                return cu_seqlens[2].attend(q, k, v)        # [cu_gpu, max_seqlen, plan]: 여러 이미지 묶음 (SS_VIT_BATCH)
++            cu_seqlens = cu_seqlens[0]                      # 여러 시퀀스: 원래 백엔드(텐서 형식)로
++        return self.orig.forward(q=q, k=k, v=v, cu_seqlens=cu_seqlens, bsz=bsz, seq_len=seq_len, **kwargs)
++
++
++def _install_vit_batching(runner) -> bool:
++    """mm_utils._get_chunked_prefill_embedding 을 감싼다: 프리필 배치에서 ViT 가 필요한 이미지를 먼저 모아 한 번(또는 패치 상한
++    단위로 몇 번)에 계산해 두고, 원래 함수에는 "이미 계산된 값이 있으면 그걸 돌려주는" 임베딩 함수를 넘긴다. 어떤 이미지를
++    인코딩할지, 캐시, 청크 자르기는 전부 원래 코드가 그대로 한다. 준비 단계에서 무엇이든 어긋나면 원래 경로로 돈다."""
++    import sys
++
++    mm = sys.modules.get("sglang.srt.managers.mm_utils")
++    if mm is None or getattr(mm, "_ss_vb_installed", False):
++        return mm is not None
++    orig = getattr(mm, "_get_chunked_prefill_embedding", None)
++    if orig is None:
++        _p("BATCH OFF: mm_utils._get_chunked_prefill_embedding not found")
++        return False
++    st = {"calls": 0, "imgs": 0, "vit_calls": 0, "skipped": 0, "errs": 0}
++
++    def precompute(data_embedding_func, embedding_items, items_size, prefix_length, extend_length, items_offset_list, device):
++        if getattr(data_embedding_func, "__name__", "") != "get_image_feature":
++            return None
++        cand = []
++        for i in range(min(len(items_size) - 1, len(prefix_length))):
++            if items_size[i] == items_size[i + 1]:
++                continue
++            its = embedding_items[items_size[i]: items_size[i + 1]]
++            offs = items_offset_list[i]
++            if offs is None or all(e < prefix_length[i] for _, e in offs):
++                continue
++            if not all(len(it.offsets) == 1 for it in its):
++                continue
++            ext = extend_length[i] if i < len(extend_length) else 0
++            if ext <= 0:
++                continue
++            cs, ce = prefix_length[i], prefix_length[i] + ext
++            for it, (a, e) in zip(its, offs):
++                if not (e >= cs and a < ce):
++                    continue
++                g = getattr(it, "image_grid_thw", None)
++                f = getattr(it, "feature", None)
++                if g is None or not isinstance(f, torch.Tensor) or f.dim() != 2 or g.shape[0] != 1:
++                    continue
++                if mm.embedding_cache.get_single(it.hash) is not None:
++                    continue
++                t, h, w = (int(x) for x in g[0].tolist())
++                M = t * h * w
++                if M != f.shape[0] or M // 4 != e - a + 1:
++                    continue
++                cand.append((it, M, e - a + 1))
++        if len(cand) < _SS_VB_MIN:
++            st["skipped"] += 1
++            return None
++        chunks, cur, tok = [], [], 0
++        for c in cand:
++            if cur and tok + c[1] > _SS_VB_MAXTOK:
++                chunks.append(cur)
++                cur, tok = [], 0
++            cur.append(c)
++            tok += c[1]
++        chunks.append(cur)
++        pre = {}
++        for ch in chunks:
++            if len(ch) < 2:
++                continue
++            items = [c[0] for c in ch]
++            mm._move_items_to_device(items, device)
++            emb = data_embedding_func(items)
++            emb = emb.reshape(-1, emb.shape[-1])
++            counts = [c[2] for c in ch]
++            if emb.shape[0] != sum(counts):
++                raise RuntimeError(f"batched ViT returned {emb.shape[0]} tokens, expected {sum(counts)}")
++            for it, e in zip(items, torch.split(emb, counts, dim=0)):
++                pre[id(it)] = e
++            st["vit_calls"] += 1
++            st["imgs"] += len(items)
++        return pre or None
++
++    def batched(data_embedding_func, embedding_items, items_size, prefix_length, extend_length, items_offset_list, input_ids):
++        pre = None
++        if runner.batch_ok:
++            try:
++                pre = precompute(data_embedding_func, embedding_items, items_size, prefix_length, extend_length,
++                                 items_offset_list, input_ids.device)
++            except Exception as e:
++                st["errs"] += 1
++                if st["errs"] <= 3:
++                    _p(f"BATCH error ({type(e).__name__}: {str(e)[:300]}); this batch uses the per-image path")
++                if st["errs"] >= 3:
++                    runner.batch_ok = False
++                    _p("BATCH OFF: 3 errors, back to the per-image path for good")
++                pre = None
++        if not pre:
++            return orig(data_embedding_func, embedding_items, items_size, prefix_length, extend_length, items_offset_list, input_ids)
++        st["calls"] += 1
++        if st["calls"] in (1, 10) or st["calls"] % 50 == 0:
++            _p(f"BATCH usage: prefill batches={st['calls']} images={st['imgs']} vit calls={st['vit_calls']} "
++               f"(avg {st['imgs'] / max(st['vit_calls'], 1):.1f} img/call) small batches left alone={st['skipped']}")
++
++        def func(items):
++            got = [pre.get(id(it)) for it in items]
++            if all(g is not None for g in got):
++                return got[0] if len(got) == 1 else torch.cat(got, dim=0)
++            return data_embedding_func(items)
++
++        return orig(func, embedding_items, items_size, prefix_length, extend_length, items_offset_list, input_ids)
++
++    mm._get_chunked_prefill_embedding = batched
++    mm._ss_vb_installed = True
++    _p(f"BATCH installed: min={_SS_VB_MIN} maxtok={_SS_VB_MAXTOK} ratio={_SS_VB_RATIO}")
++    return True
+ EAGER_LIST_VAR = "SS_GLM_VIT_EAGER_LIST"
+ CHECK_VAR = "SS_GLM_VIT_GRAPH_CHECK"
+ 
+@@ -164,10 +539,18 @@ class GlmVitGraphRunner:
+         self.n_other_thread = 0
+         self.dropped: List[int] = []
+         self.X = self.C = self.S = None
++        self._ss_rot_cache = {}
+         self.pool = None
+         # The thread that builds the runner (load_weights) is the one that captures and, in SGLang, the one that runs
+         # every model forward afterwards (see run()).
+         self._owner = threading.get_ident()
++        self.sdpa = False          # True 가 되면 블록 백엔드가 _SsOneSeqSdpa 로 감싸진 상태
++        self.batch_ok = False      # True: 여러 이미지를 묶은 호출에 _SsBatchPlan 을 쓴다 (SS_VIT_BATCH=1 + 자가 검사 통과)
++        self.n_batch = 0
++        self.n_batch_imgs = 0
++        self._t_sum = 0.0
++        self._t_n = 0
++        self._t_m = 0
+ 
+     # ------------------------------------------------------------------ the forward body (== GlmOcrVisionModel.forward)
+     def _body(self, x, cu_list, cos, sin):
+@@ -198,14 +581,40 @@ class GlmVitGraphRunner:
+         g = grid_thw.cpu() if grid_thw.is_cuda else grid_thw
+         cu = torch.repeat_interleave(g[:, 1] * g[:, 2], g[:, 0]).cumsum(dim=0, dtype=torch.int32)
+         cu = torch.cat([cu.new_zeros(1), cu])
+-        max_seqlen = int((cu[1:] - cu[:-1]).max())
++        lens = (cu[1:] - cu[:-1]).tolist()
++        max_seqlen = int(max(lens))
++        if self.batch_ok and len(lens) > 1:
++            self.n_batch += 1
++            self.n_batch_imgs += len(lens)
++            return self._body(x, [cu.to(vis.device), max_seqlen, _SsBatchPlan(lens, vis.device, _SS_VB_RATIO)], cos, sin)
+         return self._body(x, [cu.to(vis.device), max_seqlen], cos, sin)
+ 
+     def _eager_orig(self, x, grid_thw):
+         return self.vis._ss_forward_orig(x, grid_thw)
+ 
++    def _ref(self, x, grid_thw):
++        """Self-check reference. FA3: the original eager forward (bitwise). SDPA mode: the eager list path, i.e. the
++        same SDPA kernels run eagerly; the original forward uses the Triton kernel there and cannot be bitwise equal."""
++        return self._eager_list(x, grid_thw) if self.sdpa else self.vis._ss_forward_orig(x, grid_thw)
++
+     # ------------------------------------------------------------------ serving entry point
+     def run(self, x: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
++        if not _SS_TIME:
++            return self._run_inner(x, grid_thw)
++        torch.cuda.synchronize()
++        t = time.perf_counter()
++        y = self._run_inner(x, grid_thw)
++        torch.cuda.synchronize()
++        self._t_sum += time.perf_counter() - t
++        self._t_n += 1
++        self._t_m += int(x.shape[0])
++        if self._t_n in (1, 10, 50) or self._t_n % 100 == 0:
++            _p(f"time: calls={self._t_n} total={self._t_sum:.2f}s avg={self._t_sum / self._t_n * 1e3:.1f}ms "
++               f"avgM={self._t_m / self._t_n:.0f} | replay={self.n_replay} eager_list={self.n_eager_list} "
++               f"eager_orig={self.n_eager_orig} sdpa={int(self.sdpa)} batched={self.n_batch}({self.n_batch_imgs} img)")
++        return y
++
++    def _run_inner(self, x: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
+         # Single caller. Replays share per-process state: the static inputs X / C / S, one graph pool and each graph's
+         # output tensor, so two concurrent run() calls could overwrite each other's inputs or outputs. In SGLang the ViT
+         # is reached only from the model forward (GlmOcrVisionModel.forward <- Glm4vForConditionalGeneration
+@@ -242,6 +651,22 @@ class GlmVitGraphRunner:
+         return self._eager_orig(x, grid_thw)
+ 
+     def _load_static(self, M, x, grid_thw):
++        if _SS_PF_ASYNC:
++            # [team RCO] SS_PF_ASYNC=1: the rotary cos / sin rows of an (h, w) grid are built once (stock rot_pos_emb: index
++            # tensors on the CPU, a pageable host->device copy = a stream sync, two gathers) and kept on the device in the
++            # layout of the static buffers; later calls are two device copies. Same values.
++            key = (int(grid_thw[0, 1]), int(grid_thw[0, 2]))
++            cs = self._ss_rot_cache.get(key)
++            if cs is None:
++                if len(self._ss_rot_cache) >= 2048:
++                    self._ss_rot_cache.clear()
++                cos, sin, _ = self.vis.rot_pos_emb(grid_thw)
++                cs = self._ss_rot_cache[key] = (torch.cat([cos, cos], dim=-1).to(self.C.dtype).clone(),
++                                                torch.cat([sin, sin], dim=-1).to(self.S.dtype).clone())
++            self.X[:M].copy_(x)
++            self.C[:M].copy_(cs[0])
++            self.S[:M].copy_(cs[1])
++            return
+         cos, sin, _ = self.vis.rot_pos_emb(grid_thw)
+         d = cos.shape[-1]
+         self.X[:M].copy_(x)
+@@ -266,6 +691,16 @@ class GlmVitGraphRunner:
+         of memory, a CUDA or capture error) is not fatal, because the graphs only change speed: everything captured so
+         far is released and the eager forward stays. If the device cannot even be synchronised after the failure (the
+         CUDA context is unusable, e.g. after a device-side assert), the original error is raised."""
++        if _SS_PF_MIN > 0:
++            try:
++                _install_prefill_gate()
++            except Exception as e:
++                print(f"[ss-gate] install failed: {type(e).__name__}: {e}", flush=True)
++        if _SS_PROF:
++            try:
++                _install_sched_prof()
++            except Exception as e:   # 계측 실패가 서버를 죽이면 안 된다
++                _pp(f"install failed: {type(e).__name__}: {e}")
+         self._check_maxm()
+         mem0 = _mem()
+         failed = None
+@@ -287,13 +722,132 @@ class GlmVitGraphRunner:
+                f"(mem {(mem1[0] - mem0[0]) / 1e9:+.2f} GB alloc / {(mem1[1] - mem0[1]) / 1e9:+.2f} GB reserved vs before "
+                f"the capture); using the original eager forward")
+             return False
++        if os.environ.get("SS_HEAD_BENCH", "0") == "1":
++            try:
++                self._head_bench()
++            except Exception as e:
++                _p(f"HEAD bench failed ({type(e).__name__}: {str(e)[:200]})")
++        if _SS_VB:
++            try:
++                self._setup_batching()
++            except Exception as e:      # 묶음 처리는 속도만 바꾼다. 실패하면 끄고 계속 간다
++                self.batch_ok = False
++                _p(f"BATCH OFF: setup failed ({type(e).__name__}: {str(e)[:300]})")
+         if self.graphs or self.eager_list_ok:
+             return True
++        if _SS_TIME:
++            _p("TIME: no graphs; runner kept only to time the original eager forward")
++            return True
+         if self.X is not None:  # captured, but nothing usable passed the self-check (capture() reported the other OFFs)
+             _p("OFF: no graph passed the self-check and the eager-list fallback is off; using the original eager forward")
+             self.release()
+         return False
+ 
++    def _head_bench(self) -> None:
++        """SS_HEAD_BENCH=1 (측정 전용): 디코드 forward 한 번에서 출력층(lm_head 행렬곱 + argmax)이 차지하는 시간을 잰다.
++        같은 크기의 임의 가중치로 재므로 모델에는 손대지 않는다. 행 수 = 배치 x 33 (드래프트나 검증 forward 하나)."""
++        import json
++
++        from sglang.srt.server_args import get_global_server_args
++
++        cfg = json.load(open(os.path.join(get_global_server_args().model_path, "config.json")))
++        tc = cfg.get("text_config", cfg)
++        V, H, Lyr = int(tc["vocab_size"]), int(tc["hidden_size"]), int(tc.get("num_hidden_layers", 0))
++        dev, dt = self.vis.device, self.vis.dtype
++        _p(f"HEAD config: vocab={V} hidden={H} layers={Lyr} tie={tc.get('tie_word_embeddings', cfg.get('tie_word_embeddings'))} dtype={dt}")
++        with torch.no_grad():
++            for bs in (8, 32, 64):
++                rows = bs * 33
++                h = torch.randn(rows, H, device=dev, dtype=dt)
++                line = []
++                for frac in (1.0, 0.33):
++                    v = int(V * frac)
++                    w = torch.randn(v, H, device=dev, dtype=dt)
++                    # now  : 지금 경로 (행렬곱 -> float32 로 복사 -> argmax). logits_processor._copy_logits_to_buffer 가 float 로 바꾼다
++                    # nofp : float32 복사 없이 bf16 그대로 argmax (값이 같으므로 결과도 같다)
++                    # mm   : 행렬곱만
++                    fns = {"now": lambda: torch.matmul(h, w.T).float().argmax(-1),
++                           "nofp": lambda: torch.matmul(h, w.T).argmax(-1),
++                           "mm": lambda: torch.matmul(h, w.T)}
++                    for name, fn in fns.items():
++                        for _ in range(3):
++                            fn()
++                        torch.cuda.synchronize()
++                        t = time.perf_counter()
++                        for _ in range(20):
++                            fn()
++                        torch.cuda.synchronize()
++                        line.append(f"{name}@{v}: {(time.perf_counter() - t) / 20 * 1e3:.2f} ms")
++                    del w
++                _p(f"HEAD bench bs={bs} ({rows} rows): " + " | ".join(line))
++        torch.cuda.empty_cache()
++
++    def _setup_batching(self) -> None:
++        """SS_VIT_BATCH=1: 자가 검사(묶어서 계산한 값 vs 한 장씩 계산한 값) + 간이 시간 비교 뒤에 mm_utils 훅을 건다."""
++        if not (self.sdpa and self.eager_list_ok):
++            _p(f"BATCH OFF: needs SS_GLM_VIT_SDPA=1 and the eager-list path (sdpa={int(self.sdpa)} eager_list={int(self.eager_list_ok)})")
++            return
++        vis = self.vis
++        dev = vis.device
++        d_in = vis.patch_embed.proj.weight.numel() // vis.patch_embed.hidden_size
++        prev_dtype = torch.get_default_dtype()
++        torch.set_default_dtype(torch.float32)
++        try:
++            with torch.no_grad():
++                # 1) 값 비교: 길이가 다른 5장 (1장짜리 묶음, 패딩 묶음, 같은 길이 포함)
++                grids = [(26, 26), (12, 14), (20, 30), (36, 36), (26, 26)]
++                xs = [self._rand(h * w + 7 * j, d_in, dev)[: h * w] for j, (h, w) in enumerate(grids)]
++                g_all = torch.tensor([[1, h, w] for h, w in grids])
++                singles = [self._eager_list(x, torch.tensor([[1, h, w]])) for x, (h, w) in zip(xs, grids)]
++                self.batch_ok = True
++                n0, i0 = self.n_batch, self.n_batch_imgs
++                both = self._eager_list(torch.cat(xs, dim=0), g_all)
++                ref = torch.cat(singles, dim=0)
++                if both.shape != ref.shape:
++                    raise RuntimeError(f"shape {tuple(both.shape)} != {tuple(ref.shape)}")
++                diff = (both.float() - ref.float()).abs()
++                mx, mean, scale = float(diff.max()), float(diff.mean()), float(ref.float().abs().mean())
++                # 이미지별 평균 차이도 본다: 마스크나 색인이 틀리면 특정 이미지만 크게(수십 %) 어긋난다. 커널이 달라서 생기는
++                # bf16 반올림 차이는 24개 블록을 지나며 평균 3% 안팎이 된다 (SDPA vs 원본 Triton 때 0.00091 / 0.0323 과 같은 수준).
++                per, o = [], 0
++                for r in singles:
++                    n = r.shape[0]
++                    per.append(float(diff[o:o + n].mean()) / max(float(r.float().abs().mean()), 1e-9))
++                    o += n
++                _p(f"BATCH vs single: 5 images max|diff|={mx:.4f} mean|diff|={mean:.5f} (ref mean|x|={scale:.4f}) "
++                   f"per-image rel {[round(v, 3) for v in per]}")
++                if mx != mx or max(per) > 0.10:
++                    raise RuntimeError(f"batched output differs from the single-image output (per-image rel {per})")
++                # 2) 시간 비교: 480 패치 안팎 9장. 묶음 1회 vs 한 장씩 9회(그래프 재생)
++                bg = [(20, 24), (22, 22), (18, 26), (16, 30), (24, 24), (14, 28), (20, 20), (26, 26), (12, 20)]
++                bx = [self._rand(h * w, d_in, dev) for h, w in bg]
++                bcat, bgt = torch.cat(bx, dim=0), torch.tensor([[1, h, w] for h, w in bg])
++                for _ in range(2):
++                    self._eager_list(bcat, bgt)
++                torch.cuda.synchronize()
++                t = time.perf_counter()
++                for _ in range(5):
++                    self._eager_list(bcat, bgt)
++                torch.cuda.synchronize()
++                t_b = (time.perf_counter() - t) / 5
++                r0, e0, o0 = self.n_replay, self.n_eager_list, self.n_eager_orig
++                t = time.perf_counter()
++                for _ in range(5):
++                    for x, (h, w) in zip(bx, bg):
++                        self._run_inner(x, torch.tensor([[1, h, w]]))
++                torch.cuda.synchronize()
++                t_s = (time.perf_counter() - t) / 5
++                self.n_replay, self.n_eager_list, self.n_eager_orig = r0, e0, o0
++                self.n_batch, self.n_batch_imgs = n0, i0
++                _p(f"BATCH timing (9 images, {sum(h * w for h, w in bg)} patches): batched {t_b * 1e3:.1f} ms vs one-by-one {t_s * 1e3:.1f} ms")
++        except Exception:
++            self.batch_ok = False
++            raise
++        finally:
++            torch.set_default_dtype(prev_dtype)
++        if not _install_vit_batching(self):
++            self.batch_ok = False
++
+     def _check_maxm(self) -> None:
+         # The largest graph is captured with the grid (1, 2, MAXM // 2): its rotary positions run to MAXM // 2 - 1, and
+         # rot_pos_emb indexes a table of rotary_pos_emb.cos_sin_cache.shape[0] positions (8192 for GLM-OCR), so a larger
+@@ -308,6 +862,7 @@ class GlmVitGraphRunner:
+         to the device."""
+         self.graphs.clear()
+         self.X = self.C = self.S = None
++        self._ss_rot_cache = {}
+         self.pool = None
+         torch.cuda.synchronize()
+         torch.cuda.empty_cache()
+@@ -323,7 +878,14 @@ class GlmVitGraphRunner:
+ 
+     def capture(self) -> None:
+         backend = self._fa3_backend_name()
+-        if backend is not None:
++        if backend is not None and _SS_SDPA:
++            for b in self.vis.blocks:
++                if not isinstance(b.attn.qkv_backend, _SsOneSeqSdpa):
++                    b.attn.qkv_backend = _SsOneSeqSdpa(b.attn.qkv_backend)
++            self.sdpa = True
++            _p(f"SDPA: ViT attention backend is {backend}; wrapped {len(self.vis.blocks)} blocks with the one-sequence "
++               f"SDPA path, capturing graphs without fa3")
++        elif backend is not None:
+             _p(f"OFF: ViT attention backend is {backend}, graphs need fa3")
+             self.eager_list_ok = False
+             return
+@@ -341,6 +903,7 @@ class GlmVitGraphRunner:
+                 self._capture_all(self.vis.device)
+         finally:
+             torch.set_default_dtype(prev_dtype)
++            self._ss_rot_cache = {}   # drop the capture / self-check grids; serving fills it with the grids it sees
+ 
+     def _capture_all(self, dev):
+         vis = self.vis
+@@ -396,7 +959,7 @@ class GlmVitGraphRunner:
+             if self.check:
+                 a = time.perf_counter()
+                 rnd = self._rand(M, d_in, dev)
+-                ref = vis._ss_forward_orig(rnd, g)
++                ref = self._ref(rnd, g)
+                 y = self._replay(rnd, g, M)
+                 if not torch.equal(y, ref):
+                     self.dropped.append(M)
+@@ -429,12 +992,21 @@ class GlmVitGraphRunner:
+             for (M, h, w) in cand:  # same M, grid != capture grid
+                 g = torch.tensor([[1, h, w]])
+                 rnd = self._rand(M, d_in, dev)
+-                ref = vis._ss_forward_orig(rnd, g)
++                ref = self._ref(rnd, g)
+                 y = self._replay(rnd, g, M)
+                 n_grid += 1
+                 if not torch.equal(y, ref):
+                     bad_grid.append((M, h, w))
+-            if self.eager_list_ok:
++            if self.sdpa:
++                # 정보용: SDPA 경로와 원래(Triton) 경로의 출력 차이. 비트 동일은 아니고 bf16 반올림 수준이어야 한다.
++                for (h, w) in ((26, 26), (36, 36), (46, 46)):
++                    g = torch.tensor([[1, h, w]])
++                    rnd = self._rand(h * w, d_in, dev)
++                    a_ = self._eager_list(rnd, g).float()
++                    b_ = vis._ss_forward_orig(rnd, g).float()
++                    _p(f"SDPA vs original: grid {h}x{w} max|diff|={(a_ - b_).abs().max().item():.4f} "
++                       f"mean|diff|={(a_ - b_).abs().mean().item():.5f} (ref mean|x|={b_.abs().mean().item():.4f})")
++            if self.eager_list_ok and not self.sdpa:
+                 # Eager-list fallback shapes: 46x46 = 2116, 50x60 = 3000 and 64x64 = 4096 patches are above the default
+                 # MAXM 2048 (calls that get no graph); 2x1100 = 2200 is the extreme aspect ratio (a single merge row,
+                 # rotary positions far beyond any captured grid).
+diff --git a/python/sglang/srt/multimodal/processors/glm4v.py b/python/sglang/srt/multimodal/processors/glm4v.py
+index 8f7146f..8201bb1 100644
+--- a/python/sglang/srt/multimodal/processors/glm4v.py
++++ b/python/sglang/srt/multimodal/processors/glm4v.py
+@@ -1,4 +1,8 @@
++import asyncio
++import concurrent.futures
+ import os
++import threading
++import time
+ from typing import List, Union
+ 
+ from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
+@@ -18,6 +22,121 @@ except ImportError:
+     GlmOcrForConditionalGeneration = None
+ 
+ 
++# ---- hackathon (x10): 이미지 전처리 계측 + 이벤트 루프 밖 실행 ------------------------------------------
++# 원본 process_mm_data_async 는 async 이지만 본문이 전부 동기라서, 토크나이저 워커의 이벤트 루프를 요청마다
++# 통째로 막는다 (이미지 디코드 -> HF 프로세서 -> .to("cpu")). 요청이 한 줄로 처리된다.
++#   SS_MM_THREADS=0 (기본): 원본과 같은 동작 + 계측만.
++#   SS_MM_THREADS=N       : 전처리를 N 개 스레드에서 실행해 이벤트 루프를 풀어 준다.
++#   SS_MM_LOCK=1 (기본)   : HF 프로세서 호출(토크나이저 포함)은 한 번에 하나만. 0 = 완전 병렬(스레드 안전성 미검증).
++#   SS_MM_STATS_EVERY=100 : 이 요청 수마다 평균 시간을 한 줄 출력 ("[ss-mm] ...").
++_SS_MM_THREADS = int(os.environ.get("SS_MM_THREADS", "0") or 0)
++_SS_MM_LOCK = os.environ.get("SS_MM_LOCK", "1") != "0"
++_SS_MM_STATS_EVERY = int(os.environ.get("SS_MM_STATS_EVERY", "100") or 100)
++#   SS_MM_DEVICE=cpu      : HF 이미지 프로세서를 GPU 가 아니라 CPU 에서 실행한다 (기본: 원본대로 cuda).
++#                           원본은 토크나이저 워커 프로세스가 GPU 에서 리사이즈한 뒤 CPU 로 내려서 스케줄러로 보낸다.
++#                           그 GPU 는 스케줄러(모델) 프로세스와 같은 장치라 두 프로세스가 번갈아 쓴다.
++_SS_MM_DEVICE = os.environ.get("SS_MM_DEVICE", "")
++#   SS_MM_SCALE=0.8        : 입력 크롭을 가로세로 0.8 배로 줄인 뒤 처리한다 (기본 1.0 = 끔). 패치 수가 scale^2 로 줄어
++#                            ViT, prefill, 전처리가 모두 가벼워진다. 모델 입력이 바뀌므로 품질을 반드시 확인할 것.
++#   SS_MM_SCALE_TEXT / _TABLE / _FORMULA : 과제별 배율 (요청의 과제 프롬프트로 구분). 없으면 SS_MM_SCALE 을 쓴다.
++#   SS_MM_SCALE_MINPIX=N   : 픽셀 수가 N 이하인 작은 크롭은 줄이지 않는다 (기본 0 = 전부 줄임).
++#   SS_MM_MAXPIX=N         : 배율 적용 후에도 픽셀 수가 N 을 넘으면 N 에 맞춰 더 줄인다 (기본 0 = 끔).
++#                            401408 = 패치 2048 개 = ViT 그래프가 덮는 최대 크기.
++def _ss_f(name, default):
++    v = os.environ.get(name, "")
++    return float(v) if v else default
++
++
++_SS_MM_SCALE = _ss_f("SS_MM_SCALE", 1.0)
++_SS_MM_SCALE_BY_TASK = {
++    "text": _ss_f("SS_MM_SCALE_TEXT", _SS_MM_SCALE),
++    "table": _ss_f("SS_MM_SCALE_TABLE", _SS_MM_SCALE),
++    "formula": _ss_f("SS_MM_SCALE_FORMULA", _SS_MM_SCALE),
++}
++_SS_MM_SCALE_MINPIX = int(os.environ.get("SS_MM_SCALE_MINPIX", "0") or 0)
++_SS_MM_MAXPIX = int(os.environ.get("SS_MM_MAXPIX", "0") or 0)
++# 과제별 상한: SS_MM_MAXPIX_TEXT / _TABLE / _FORMULA. 없으면 SS_MM_MAXPIX 를 쓴다.
++_SS_MM_MAXPIX_BY_TASK = {
++    t: int(os.environ.get(f"SS_MM_MAXPIX_{t.upper()}", "") or _SS_MM_MAXPIX) for t in ("text", "table", "formula")
++}
++_SS_MM_RESIZE_ON = any(v > 0 for v in _SS_MM_MAXPIX_BY_TASK.values()) or any(
++    v < 1.0 for v in _SS_MM_SCALE_BY_TASK.values()
++)
++
++
++#   SS_MM_VALCACHE=1 (기본 0 = 끔): HF 프로세서가 호출마다 하는 kwargs 검증에서, 검증용 클래스를 한 번만 만든다.
++#       transformers 의 ProcessorMixin._merge_kwargs 는 호출마다 huggingface_hub.dataclasses.validate_typed_dict 를 부르고,
++#       그 함수는 매번 TypedDict 를 make_dataclass 로 새 dataclass 로 바꾼다(내부에서 exec 로 __init__/__repr__/__eq__ 를
++#       생성. exec 마다 filelock 의 감사 훅도 돈다). 요청마다 같은 필드로 같은 클래스를 다시 만드는 일이라, 필드 구성이
++#       같으면 처음 만든 클래스를 다시 쓴다. 검증 자체(strict_cls(**data))는 매번 그대로 수행한다. 모델 입력은 바뀌지 않는다.
++_SS_MM_VALCACHE = os.environ.get("SS_MM_VALCACHE", "0") == "1"
++
++
++def _ss_install_valcache():
++    try:
++        import huggingface_hub.dataclasses as _hd
++
++        orig = _hd._build_strict_cls_from_typed_dict
++        if getattr(orig, "_ss_cached", False):
++            return
++        cache = {}
++
++        def cached(schema):
++            try:
++                ann = schema.__annotations__
++                key = (schema.__name__, getattr(schema, "__total__", True), tuple((k, id(v)) for k, v in ann.items()))
++            except Exception:
++                return orig(schema)
++            hit = cache.get(key)
++            if hit is None:
++                # 키에 쓴 id() 가 재사용되지 않도록 주석 객체들을 함께 붙잡아 둔다
++                hit = cache[key] = (orig(schema), tuple(ann.values()))
++                if len(cache) in (1, 2, 4, 8, 16, 64):
++                    print(f"[ss-mm] valcache: {len(cache)} strict class(es) built ({schema.__name__}, {len(ann)} fields)", flush=True)
++            return hit[0]
++
++        cached._ss_cached = True
++        _hd._build_strict_cls_from_typed_dict = cached
++        print("[ss-mm] valcache ON: validate_typed_dict reuses its strict dataclass per field set", flush=True)
++    except Exception as e:      # 내부 이름이 바뀐 버전이면 그대로 둔다
++        print(f"[ss-mm] valcache OFF: {e!r}", flush=True)
++
++
++if _SS_MM_VALCACHE:
++    _ss_install_valcache()
++
++
++def _ss_task(input_text):
++    if isinstance(input_text, str):
++        if "Table Recognition" in input_text:
++            return "table"
++        if "Formula Recognition" in input_text:
++            return "formula"
++    return "text"
++
++
++def _ss_downscale(im, scale, maxpix=0):
++    """PIL 이미지만 줄인다. 결과 크기는 28 의 배수로 맞춰 HF 프로세서의 재샘플링이 한 번 더 일어나지 않게 한다."""
++    try:
++        w, h = im.size
++    except Exception:          # 텐서나 dict (전처리된 입력) 는 그대로
++        return im
++    if not hasattr(im, "resize"):
++        return im
++    s = scale if (scale < 1.0 and w * h > _SS_MM_SCALE_MINPIX) else 1.0
++    if maxpix > 0 and w * h * s * s > maxpix:
++        s = (maxpix / float(w * h)) ** 0.5
++    if s >= 1.0:
++        return im
++    from PIL import Image
++
++    nw = max(28, int(round(w * s / 28.0)) * 28)
++    nh = max(28, int(round(h * s / 28.0)) * 28)
++    if nw >= w and nh >= h:
++        return im
++    return im.resize((nw, nh), Image.BICUBIC)
++
++
+ class Glm4vImageProcessor(SGLangBaseProcessor):
+     models = [
+         m
+@@ -42,6 +161,15 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
+             print(f"[ss-glm-pv-bf16] {'ON' if ok else 'OFF'} (model dtype {dt}, server dtype {getattr(server_args, 'dtype', None)})",
+                   flush=True)
+ 
++        self._ss_pool = (
++            concurrent.futures.ThreadPoolExecutor(max_workers=_SS_MM_THREADS, thread_name_prefix="ss-mm")
++            if _SS_MM_THREADS > 0 else None
++        )
++        self._ss_proc_lock = threading.Lock()
++        self._ss_stat_lock = threading.Lock()
++        self._ss_stat = {"n": 0, "load": 0.0, "wait": 0.0, "proc": 0.0, "rope": 0.0, "t_first": None, "inflight": 0, "max_inflight": 0}
++        print(f"[ss-mm] threads={_SS_MM_THREADS} lock={int(_SS_MM_LOCK)} device={_SS_MM_DEVICE or 'orig(cuda)'} scale={_SS_MM_SCALE_BY_TASK} minpix={_SS_MM_SCALE_MINPIX} maxpix={_SS_MM_MAXPIX_BY_TASK} io_workers={os.environ.get('SGLANG_IO_WORKERS', 4)} pid={os.getpid()}", flush=True)
++
+         # GLM-V specific tokens
+         self.IMAGE_TOKEN = "<|image|>"
+         self.VIDEO_TOKEN = "<|video|>"
+@@ -93,14 +221,28 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
+         )
+         return mrope_positions.squeeze(1), mrope_position_delta
+ 
+-    async def process_mm_data_async(
+-        self,
+-        image_data: List[Union[str, bytes]],
+-        input_text,
+-        request_obj,
+-        *args,
+-        **kwargs,
+-    ):
++    def process_mm_data(self, input_text, images=None, videos=None, audios=None, **kwargs):
++        if _SS_MM_DEVICE != "cpu" or not images or videos or audios:
++            return super().process_mm_data(input_text, images=images, videos=videos, audios=audios, **kwargs)
++        import torch
++
++        result = self._processor.__call__(
++            text=[input_text], padding=True, return_tensors="pt", images=images, device="cpu", **kwargs
++        )
++        if getattr(self, "_ss_pv_bf16", False):   # 원본과 같은 bf16 전송 (스케줄러가 어차피 같은 캐스팅을 한다)
++            _pv = result.get("pixel_values")
++            if isinstance(_pv, torch.Tensor) and _pv.dtype == torch.float32:
++                result["pixel_values"] = _pv.to(torch.bfloat16)
++        return result
++
++    def _ss_process_sync(self, image_data, input_text, request_obj):
++        st = self._ss_stat
++        with self._ss_stat_lock:
++            if st["t_first"] is None:
++                st["t_first"] = time.perf_counter()
++            st["inflight"] += 1
++            st["max_inflight"] = max(st["max_inflight"], st["inflight"])
++        t0 = time.perf_counter()
+         base_output = self.load_mm_data(
+             prompt=input_text,
+             image_data=image_data,
+@@ -110,9 +252,22 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
+ 
+         if base_output.videos:
+             base_output.videos = request_obj.video_data
+-        mm_items, input_ids, ret = self.process_and_combine_mm_data(
+-            base_output, self.mm_tokens
+-        )
++        if _SS_MM_RESIZE_ON and base_output.images:
++            _tk = _ss_task(input_text)
++            _sc, _mp = _SS_MM_SCALE_BY_TASK[_tk], _SS_MM_MAXPIX_BY_TASK[_tk]
++            base_output.images = [_ss_downscale(im, _sc, _mp) for im in base_output.images]
++        t1 = time.perf_counter()
++        if _SS_MM_LOCK and self._ss_pool is not None:
++            self._ss_proc_lock.acquire()
++        t2 = time.perf_counter()
++        try:
++            mm_items, input_ids, ret = self.process_and_combine_mm_data(
++                base_output, self.mm_tokens
++            )
++        finally:
++            if _SS_MM_LOCK and self._ss_pool is not None:
++                self._ss_proc_lock.release()
++        t3 = time.perf_counter()
+ 
+         input_ids = input_ids.flatten()
+         mrope_positions, mrope_position_delta = MRotaryEmbedding.get_rope_index_glm4v(
+@@ -124,7 +279,7 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
+         )
+         mrope_positions = mrope_positions.squeeze(1)
+ 
+-        return MultimodalProcessorOutput(
++        out = MultimodalProcessorOutput(
+             input_ids=input_ids.tolist(),
+             mm_items=mm_items,
+             im_token_id=self.mm_tokens.image_token_id,
+@@ -132,3 +287,35 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
+             mrope_positions=mrope_positions,
+             mrope_position_delta=mrope_position_delta,
+         )
++        t4 = time.perf_counter()
++        with self._ss_stat_lock:
++            st["inflight"] -= 1
++            st["n"] += 1
++            st["load"] += t1 - t0
++            st["wait"] += t2 - t1
++            st["proc"] += t3 - t2
++            st["rope"] += t4 - t3
++            if st["n"] % _SS_MM_STATS_EVERY == 0:
++                n, el = _SS_MM_STATS_EVERY, t4 - st["t_first"]
++                print(
++                    f"[ss-mm] n={st['n']} 최근 {n}건 평균: load={st['load'] / n * 1e3:.1f}ms lock대기={st['wait'] / n * 1e3:.1f}ms "
++                    f"proc={st['proc'] / n * 1e3:.1f}ms rope+pack={st['rope'] / n * 1e3:.1f}ms | "
++                    f"구간 {el:.2f}s = {n / el:.0f} req/s, 동시 최대 {st['max_inflight']}",
++                    flush=True,
++                )
++                st.update(load=0.0, wait=0.0, proc=0.0, rope=0.0, t_first=None, max_inflight=0)
++        return out
++
++    async def process_mm_data_async(
++        self,
++        image_data: List[Union[str, bytes]],
++        input_text,
++        request_obj,
++        *args,
++        **kwargs,
++    ):
++        if self._ss_pool is None:
++            return self._ss_process_sync(image_data, input_text, request_obj)
++        return await asyncio.get_running_loop().run_in_executor(
++            self._ss_pool, self._ss_process_sync, image_data, input_text, request_obj
++        )
+diff --git a/python/sglang/srt/speculative/ngram_info.py b/python/sglang/srt/speculative/ngram_info.py
+index 1a2653a..526589f 100644
+--- a/python/sglang/srt/speculative/ngram_info.py
++++ b/python/sglang/srt/speculative/ngram_info.py
+@@ -289,7 +289,12 @@ class NgramVerifyInput(SpecInput):
+         logits_output: LogitsProcessorOutput,
+     ):
+         bs = batch.batch_size()
+-        target_predict = torch.argmax(logits_output.next_token_logits, dim=-1)
++        _ntl = logits_output.next_token_logits
++        if _ntl.is_floating_point():
++            target_predict = torch.argmax(_ntl, dim=-1)
++        else:
++            # [team RCO] SS_HEAD_IDS=1: the logits processor already took the argmax; next_token_logits is int64 ids [rows, 1]
++            target_predict = _ntl[:, 0].contiguous()
+         target_predict = target_predict.reshape(bs, self.draft_token_num)
+ 
+         candidates = self.draft_token.reshape(bs, self.draft_token_num)
+diff --git a/python/sglang/srt/speculative/selfspec_diffusion_worker.py b/python/sglang/srt/speculative/selfspec_diffusion_worker.py
+index dea993d..d01beb6 100644
+--- a/python/sglang/srt/speculative/selfspec_diffusion_worker.py
++++ b/python/sglang/srt/speculative/selfspec_diffusion_worker.py
+@@ -66,6 +66,7 @@ from sglang.srt.speculative.spec_utils import generate_token_bitmask, traverse_t
+ 
+ logger = logging.getLogger(__name__)
+ _DBG = os.environ.get("SELFSPEC_DEBUG", "0") == "1"
++_ROUNDLOG = os.environ.get("SS_ROUNDLOG", "0") == "1"   # measurement only
+ 
+ 
+ class _SelfSpecVerifyMixin:
+@@ -749,10 +750,15 @@ class SelfSpecDiffusionWorker:
+             if getattr(self, "_tn2", 0) < 4:
+                 self._tn2 = getattr(self, "_tn2", 0) + 1
+                 print(f"[TIME2] draft prep+alloc={(_b-_a)*1e3:.2f}ms  model_fwd={(_c-_b)*1e3:.2f}ms", flush=True)
+-        logits = r.logits_output.next_token_logits.view(bs, n, -1)  # logit[i,j] predicts win[i,j+1]
++        _ntl = r.logits_output.next_token_logits
++        logits = _ntl.view(bs, n, -1)  # logit[i,j] predicts win[i,j+1]
++        # [team RCO] SS_HEAD_IDS=1: next_token_logits is int64 ids [rows, 1] (argmax taken in the logits processor)
++        _ids_mode = not _ntl.is_floating_point()
++        if _ids_mode and not self._plain(batch):
++            raise RuntimeError("SS_HEAD_IDS=1 supports plain greedy requests only (temperature 0, no penalties / grammar / logprobs)")
+         # With n=K+1 (SELFSPEC_TRAIN_MASKS=1) there is an extra row K that predicts the first token of the
+         #   NEXT block; it is unused this round. The draft slice (:K-1) stays valid.
+-        am = logits.argmax(-1)  # [bs, n]
++        am = logits[..., 0].clone() if _ids_mode else logits.argmax(-1)  # [bs, n]
+         if self._fulldraft and not self._plain(batch):
+             # a0 (= am[:, 0], the verify chain's root) is committed unconditionally: draw it as AR decode would. The draft tokens
+             # d1.. stay the argmax of the mask rows (a deterministic draft; the verify makes the committed tokens AR samples).
+@@ -999,6 +1005,11 @@ class SelfSpecDiffusionWorker:
+             print(f"[selfspec-fulldraft] committed/round={[c + 1 for c in js]} "
+                   f"tok/fwd_cum={self._tt / max(1, self._tf):.2f}", flush=True)
+         self._round_hist_update([c + 1 for c in js])
++        if _ROUNDLOG:   # SS_ROUNDLOG=1 (measurement only): one line per round: wall time, batch size, committed and prompt signature per request
++            import time as _time
++            print(f"[rl] {os.getpid()} {_time.time():.4f} {len(js)} {','.join(str(c + 1) for c in js)} "
++                  f"{','.join(str(sum(r.origin_input_ids[-6:]) % 1000) for r in batch.reqs)} "
++                  f"{','.join(str(len(r.output_ids)) for r in batch.reqs)}", flush=True)
+         batch.forward_mode = ForwardMode.DECODE
+         return GenerationBatchResult(
+             logits_output=logits_output,
+@@ -1144,6 +1155,9 @@ class SelfSpecDiffusionWorker:
+                 self.ss_release_stash("extend forward")
+             mwb = batch.get_model_worker_batch()
+             r = self.target_worker.forward_batch_generation(mwb)
++            if _ROUNDLOG:
++                import time as _time
++                print(f"[rl-p] {os.getpid()} {_time.time():.4f} {len(batch.reqs)} {int(batch.seq_lens_sum)}", flush=True)
+             # the first generated token per req is the seed for that req's first decode block[0].
+             nti = r.next_token_ids.view(-1)
+             # write straight into the device-resident pool (no int() x bs D2H); only a readiness flag stays on the host.
+diff --git a/python/sglang/srt/speculative/selfspec_fast_attn.py b/python/sglang/srt/speculative/selfspec_fast_attn.py
+index 5b15f81..5f59b28 100644
+--- a/python/sglang/srt/speculative/selfspec_fast_attn.py
++++ b/python/sglang/srt/speculative/selfspec_fast_attn.py
+@@ -374,7 +374,13 @@ class SelfSpecFastPlanner:
+         from sglang.srt.layers.attention.flashinfer_backend import PrefillMetadata
+ 
+         draft = role == ROLE_DRAFT
+-        return PrefillMetadata([w], False, False, ss_causal=not draft, ss_seed_causal=draft, ss_K=n)
++        # [team RCO] SS_ABL_NOSEED=1 (measurement only): skip the draft's second (CAUSAL) attention run, i.e. the seed row keeps
++        # its NON_CAUSAL output. One of the three passes over the prefix KV per round goes away, so the time difference is the
++        # cost of one KV pass. Outputs are NOT the reference outputs with this on (the seed row then sees the mask rows).
++        seed_pass = draft and os.environ.get("SS_ABL_NOSEED", "0") != "1"
++        if draft and not seed_pass:
++            self._once(("abl", "noseed"), "[selfspec-fastattn] SS_ABL_NOSEED=1: draft seed-row CAUSAL pass skipped (measurement only)")
++        return PrefillMetadata([w], False, False, ss_causal=not draft, ss_seed_causal=seed_pass, ss_K=n)
+ 
+     def _plan_checked(self, st: _RoleState, w, role: str, bs: int, where: str):
+         """_cpp_plan; with SELFSPEC_CHECK=1 first flashinfer's own plan() on the same inputs as the reference plan info."""

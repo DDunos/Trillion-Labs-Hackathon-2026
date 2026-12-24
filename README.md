@@ -13,8 +13,13 @@ GravityOCR 추론 시간을 평가 서버(L40S, test 402크롭) 기준 **10.95�
 | `docs/REPORT.md` | 마지막 밤의 측정과 판단 기록 (시간 분해, 수락 길이 분포, 채택·기각) |
 | `docs/SUBMIT_LOG.md` | 에이전트가 남긴 서버 제출 기록 |
 | `docs/EXPERIMENTS_box1.md`, `EXPERIMENTS_box2.md`, `EXPERIMENTS_agent.md` | 박스별 실험 한 줄 기록 (설정, 시간) |
-| `docs/AGENT_BRIEF_box1.md` | 코딩 에이전트에게 준 작업 지시서 |
-| `tools/` | 빠른 러너, 출력 비교, 점수 조회, 제출 스크립트. `tools/sweeps/`는 실험 묶음 스크립트 |
+| `docs/STORY_1_day.md`, `docs/STORY_2_final_night.md` | 가설과 시행착오를 시간순으로 정리한 기록 (1부: 10.95 → 4.67초, 2부: → 3.68초) |
+| `docs/handoff/CONTINUE_PROMPT.md` | **이 프로젝트를 이어갈 때 쓰는 프롬프트** (환경 재구성, 확인된 병목, 다음 후보) |
+| `docs/handoff/ANBOIMS_OCR_PROMPT.md` | 이 결과를 AnBoIms 신분증 OCR에 옮길 때 쓰는 프롬프트 |
+| `docs/slides/` | 최종 발표 자료와 포트폴리오 자료 |
+| `docs/AGENT_BRIEF_box1.md`, `AGENT_BRIEF_box2.md` | 코딩 에이전트에게 준 작업 지시서 |
+| `patches/` | 주최 측 스택(trida-stack `79ed00c`) 대비 우리가 고친 줄 전부 |
+| `tools/` | 빠른 러너, 출력 비교, 점수 조회, 제출 스크립트. `tools/sweeps/`는 실험 묶음 스크립트. `tools/prep/`는 대회 전에 만든 측정 도구 |
 | `prof/` | 프로파일링 스크립트. `prof/data/`는 py-spy 결과 |
 | `logs/` | 실험 실행 로그 원본 |
 | `shelved/` | 검증하지 못해 쓰지 않은 코드 |

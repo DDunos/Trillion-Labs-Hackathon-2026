@@ -1,0 +1,31 @@
+[ss-prof] installed (level 2); a line every 100 batches
+[ss-vit-graph] SDPA: ViT attention backend is VisionTritonAttention; wrapped 24 blocks with the one-sequence SDPA path, capturing graphs without fa3
+[ss-vit-graph] SDPA vs original: grid 26x26 max|diff|=0.0232 mean|diff|=0.00091 (ref mean|x|=0.0323)
+[ss-vit-graph] SDPA vs original: grid 36x36 max|diff|=0.0250 mean|diff|=0.00092 (ref mean|x|=0.0322)
+[ss-vit-graph] SDPA vs original: grid 46x46 max|diff|=0.0164 mean|diff|=0.00080 (ref mean|x|=0.0322)
+[ss-vit-graph] time: calls=1 total=0.00s avg=2.9ms avgM=140 | replay=1 eager_list=0 eager_orig=0 sdpa=1
+[ss-vit-graph] usage: calls=1 replay=1 eager_list=0 eager_orig=0
+[ss-vit-graph] time: calls=10 total=0.04s avg=3.5ms avgM=360 | replay=10 eager_list=0 eager_orig=0 sdpa=1
+[ss-vit-graph] usage: calls=10 replay=10 eager_list=0 eager_orig=0
+[ss-vit-graph] time: calls=50 total=0.20s avg=4.0ms avgM=468 | replay=50 eager_list=0 eager_orig=0 sdpa=1
+[ss-vit-graph] time: calls=100 total=0.59s avg=5.9ms avgM=774 | replay=98 eager_list=2 eager_orig=0 sdpa=1
+[ss-vit-graph] usage: calls=100 replay=98 eager_list=2 eager_orig=0
+[ss-vit-graph] time: calls=200 total=1.08s avg=5.4ms avgM=669 | replay=195 eager_list=5 eager_orig=0 sdpa=1
+[ss-prof] batches=100 interval=69.91s | recv_requests=8.11s(724041x, 0.0ms) run_batch[decode]=3.09s(48x, 64.3ms, bs 92.2) run_batch[prefill]=2.63s(52x, 50.6ms, bs 5.3) get_next_batch_to_run=2.17s(724041x, 0.0ms) process_input_requests=0.33s(724041x, 0.0ms) process_batch_result=0.08s(100x, 0.8ms)   (mm hash: from_processor_output)=0.00s(405x, 0.0ms)
+[ss-vit-graph] time: calls=300 total=1.42s avg=4.7ms avgM=544 | replay=293 eager_list=7 eager_orig=0 sdpa=1
+[ss-vit-graph] time: calls=400 total=1.75s avg=4.4ms avgM=481 | replay=393 eager_list=7 eager_orig=0 sdpa=1
+[ss-prof] batches=200 interval=3.73s | run_batch[decode]=3.02s(81x, 37.3ms, bs 49.7) run_batch[prefill]=0.63s(19x, 33.2ms, bs 7.0) process_batch_result=0.05s(100x, 0.5ms) get_next_batch_to_run=0.03s(100x, 0.3ms) recv_requests=0.00s(100x, 0.0ms) process_input_requests=0.00s(100x, 0.0ms)
+[ss-prof] batches=300 interval=1.72s | run_batch[decode]=1.70s(100x, 17.0ms, bs 15.6) process_batch_result=0.01s(100x, 0.1ms) get_next_batch_to_run=0.01s(100x, 0.1ms) recv_requests=0.00s(100x, 0.0ms) process_input_requests=0.00s(100x, 0.0ms)
+[ss-prof] batches=400 interval=0.88s | run_batch[decode]=0.87s(100x, 8.7ms, bs 3.3) process_batch_result=0.01s(100x, 0.1ms) get_next_batch_to_run=0.00s(100x, 0.0ms) recv_requests=0.00s(100x, 0.0ms) process_input_requests=0.00s(100x, 0.0ms)
+[ss-prof] batches=500 interval=0.62s | run_batch[decode]=0.61s(100x, 6.1ms, bs 1.0) process_batch_result=0.01s(100x, 0.1ms) recv_requests=0.00s(100x, 0.0ms) get_next_batch_to_run=0.00s(100x, 0.0ms) process_input_requests=0.00s(100x, 0.0ms)
+[ss-prof] batches=600 interval=0.62s | run_batch[decode]=0.61s(100x, 6.1ms, bs 1.0) process_batch_result=0.01s(100x, 0.1ms) recv_requests=0.00s(100x, 0.0ms) get_next_batch_to_run=0.00s(100x, 0.0ms) process_input_requests=0.00s(100x, 0.0ms)
+[ss-prof] batches=700 interval=0.62s | run_batch[decode]=0.61s(100x, 6.1ms, bs 1.0) process_batch_result=0.01s(100x, 0.1ms) recv_requests=0.00s(100x, 0.0ms) get_next_batch_to_run=0.00s(100x, 0.0ms) process_input_requests=0.00s(100x, 0.0ms)
+[ss-prof] batches=800 interval=0.62s | run_batch[decode]=0.61s(100x, 6.1ms, bs 1.0) process_batch_result=0.01s(100x, 0.1ms) recv_requests=0.00s(100x, 0.0ms) get_next_batch_to_run=0.00s(100x, 0.0ms) process_input_requests=0.00s(100x, 0.0ms)
+[ss-vit-graph] time: calls=500 total=2.33s avg=4.7ms avgM=534 | replay=491 eager_list=9 eager_orig=0 sdpa=1
+[ss-vit-graph] time: calls=600 total=2.83s avg=4.7ms avgM=544 | replay=588 eager_list=12 eager_orig=0 sdpa=1
+[ss-prof] batches=900 interval=3.44s | run_batch[prefill]=1.55s(24x, 64.6ms, bs 9.2) run_batch[decode]=1.28s(76x, 16.8ms, bs 19.4) recv_requests=0.35s(4256x, 0.1ms) get_next_batch_to_run=0.15s(4256x, 0.0ms) process_batch_result=0.06s(100x, 0.6ms) process_input_requests=0.03s(4256x, 0.0ms)   (mm hash: from_processor_output)=0.01s(402x, 0.0ms)
+[ss-vit-graph] time: calls=700 total=3.18s avg=4.5ms avgM=510 | replay=686 eager_list=14 eager_orig=0 sdpa=1
+[ss-vit-graph] time: calls=800 total=3.50s avg=4.4ms avgM=480 | replay=786 eager_list=14 eager_orig=0 sdpa=1
+#   SS_SCHED_PROF=1|2 : 스케줄러 루프의 단계별 누적 시간을 100 배치마다 출력한다 ("[ss-prof] ...").
+    print(f"[ss-prof] {msg}", flush=True)
+    print(f"[ss-vit-graph] {msg}", flush=True)
